@@ -2,8 +2,13 @@ mod path;
 mod transliterate;
 pub use path::Path;
 
-use std::io::Read;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path as Path_,
+};
 
+pub struct Storage {}
 pub enum StorageError {
     WrongPassword,
     UnknownFileFormat,
@@ -27,4 +32,20 @@ pub fn verify_magic<R: Read>(reader: &mut R) -> Result<(), StorageError> {
         return Err(StorageError::UnknownFileFormat);
     }
     Ok(())
+}
+
+impl Storage {
+    pub fn new(path: &Path_, master_password: &str) -> Result<Self, StorageError> {
+        let mut file = std::fs::File::create_new(path).map_err(StorageError::IO)?;
+        file.write_all(&PSWD_MAGIC).map_err(StorageError::IO)?;
+        Ok(Self {})
+    }
+    pub fn open(path: &Path_, master_password: &str) -> Result<Self, StorageError> {
+        let mut file = File::open(path).map_err(StorageError::IO)?;
+        verify_magic(&mut file)?;
+        Ok(Self {})
+    }
+    pub fn change_password(&mut self, new_password: &str) -> Result<(), ()> {
+        Ok(())
+    }
 }
