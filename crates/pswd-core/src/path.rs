@@ -56,7 +56,7 @@ impl Path {
         normalized.trim_end_matches(' ').to_owned()
     }
 
-    pub fn new(input: &str) -> Result<(Self, usize), CodecError> {
+    pub fn new(input: &str) -> Result<Self, CodecError> {
         let input = Self::normalize(input);
         let mut out = Vec::with_capacity(input.len() * 6 / 8 + 1);
         let mut bits = 0u32;
@@ -82,8 +82,7 @@ impl Path {
             out.push((bits << (8 - bit_len)) as u8);
         }
 
-        let len = out.len();
-        Ok((Self(out), len))
+        Ok(Self(out))
     }
 
     fn decode(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
@@ -146,22 +145,22 @@ mod tests {
         let source = "abcdefghij";
         for len in 0..=8 {
             let expected = &source[..len];
-            let (path, encoded_len) = Path::new(expected).unwrap();
-            assert_eq!(encoded_len, path.as_bytes().len(), "len {len}");
+            let path = Path::new(expected).unwrap();
+            assert_eq!(path.len(), path.as_bytes().len(), "len {len}");
             assert_eq!(path.as_string().unwrap(), expected, "len {len}");
         }
     }
 
     #[test]
     fn new_has_no_terminator() {
-        let (path, len) = Path::new("abc").unwrap();
-        assert_eq!(len, 3);
+        let path = Path::new("abc").unwrap();
+        assert_eq!(path.len(), 3);
         assert_eq!(path.as_bytes().len(), 3);
     }
 
     #[test]
     fn internal_space_is_preserved() {
-        let (path, _) = Path::new("a b").unwrap();
+        let path = Path::new("a b").unwrap();
         assert_eq!(path.as_string().unwrap(), "a b");
     }
 
@@ -173,8 +172,8 @@ mod tests {
     #[test]
     fn trailing_padding_space_is_trimmed() {
         for input in ["abc", "abcdefg"] {
-            let (path, len) = Path::new(input).unwrap();
-            assert_eq!(path.as_bytes().len(), len, "input {input}");
+            let path = Path::new(input).unwrap();
+            assert_eq!(path.as_bytes().len(), path.len(), "input {input}");
 
             // The unused 6 bits form the padding symbol (index 0 = space).
             assert_eq!(
@@ -188,12 +187,12 @@ mod tests {
 
     #[test]
     fn from_reader_reads_exactly_len_bytes() {
-        let (path, len) = Path::new("abc").unwrap();
+        let path = Path::new("abc").unwrap();
         let mut data = path.as_bytes().to_vec();
         data.extend_from_slice(b"tail");
 
         let mut reader = &data[..];
-        let decoded = Path::from_reader(&mut reader, len).unwrap();
+        let decoded = Path::from_reader(&mut reader, path.len()).unwrap();
 
         assert_eq!(decoded, path);
         assert_eq!(reader, &b"tail"[..]);
@@ -201,10 +200,10 @@ mod tests {
 
     #[test]
     fn truncated_stream_is_invalid() {
-        let (path, len) = Path::new("abc").unwrap();
-        let bytes = &path.as_bytes()[..len - 1];
+        let path = Path::new("abc").unwrap();
+        let bytes = &path.as_bytes()[..path.len() - 1];
         assert!(matches!(
-            Path::from_reader(&mut &bytes[..], len),
+            Path::from_reader(&mut &bytes[..], path.len()),
             Err(CodecError::InvalidData)
         ));
     }
