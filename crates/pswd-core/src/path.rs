@@ -1,12 +1,19 @@
 use std::io::{self, Read};
 
-const ALPHABET: &[u8] = b" -./0123456789@_abcdefghijklmnopqrstuvwxyz";
+// Symbols are packed into 6-bit indices. Keep the existing symbols at their
+// current positions so paths encoded with the ASCII-only alphabet stay valid;
+// the Cyrillic symbols produced by transliteration are appended after 'z'.
+const ALPHABET: &[char] = &[
+    ' ', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '_', 'a', 'b', 'c',
+    'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', 'в', 'ж', 'л', 'ф', 'ц', 'э', 'ю', 'я',
+];
 
 #[derive(Debug)]
 pub enum CodecError {
     Io(io::Error),
     InvalidData,
-    UnsupportedCharacter(u8),
+    UnsupportedCharacter(char),
 }
 
 impl From<io::Error> for CodecError {
@@ -20,9 +27,7 @@ impl std::fmt::Display for CodecError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidData => write!(f, "invalid encoded data"),
-            Self::UnsupportedCharacter(ch) => {
-                write!(f, "unsupported character: {:?}", char::from(*ch))
-            }
+            Self::UnsupportedCharacter(ch) => write!(f, "unsupported character: {ch:?}"),
         }
     }
 }
@@ -48,10 +53,8 @@ impl Path {
     }
     pub fn normalize(input: &str) -> String {
         let normalized: String = crate::transliterate::transliterate(input)
-            .bytes()
-            .map(|b| b.to_ascii_lowercase())
-            .filter(|b| ALPHABET.contains(b))
-            .map(char::from)
+            .chars()
+            .filter(|ch| ALPHABET.contains(ch))
             .collect();
         normalized.trim_end_matches(' ').to_owned()
     }
@@ -62,10 +65,10 @@ impl Path {
         let mut bits = 0u32;
         let mut bit_len = 0u8;
 
-        for ch in input.bytes() {
+        for ch in input.chars() {
             let index = ALPHABET
                 .iter()
-                .position(|&b| b == ch)
+                .position(|&symbol| symbol == ch)
                 .ok_or(CodecError::UnsupportedCharacter(ch))? as u32;
 
             bits = (bits << 6) | index;
@@ -85,8 +88,8 @@ impl Path {
         Ok(Self(out))
     }
 
-    fn decode(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-        let mut out = Vec::with_capacity(bytes.len() * 8 / 6);
+    fn decode(bytes: &[u8]) -> Result<String, CodecError> {
+        let mut out = String::with_capacity(bytes.len() * 8 / 6);
         let mut bits = 0u32;
         let mut bit_len = 0u8;
 
@@ -106,7 +109,7 @@ impl Path {
             }
         }
 
-        while out.last() == Some(&b' ') {
+        while out.ends_with(' ') {
             out.pop();
         }
 
@@ -131,8 +134,7 @@ impl Path {
     }
 
     pub fn as_string(&self) -> Result<String, CodecError> {
-        let decoded = Self::decode(&self.0)?;
-        String::from_utf8(decoded).map_err(|_| CodecError::InvalidData)
+        Self::decode(&self.0)
     }
 }
 
@@ -167,6 +169,46 @@ mod tests {
     #[test]
     fn normalize_trims_trailing_spaces() {
         assert_eq!(Path::normalize("abc  "), "abc");
+    }
+
+    #[test]
+    fn cyrillic_alphabet_round_trip() {
+        for input in ["в", "ж", "л", "ф", "ц", "э", "ю", "я"] {
+            assert_eq!(Path::normalize(input), input, "normalize {input}");
+            let path = Path::new(input).unwrap();
+            assert_eq!(path.as_string().unwrap(), input, "round trip {input}");
+        }
+    }
+
+    #[test]
+    fn mixed_paths_round_trip() {
+        let source = "aв жл фц эюя 123";
+        assert_eq!(Path::normalize(source), source);
+        let path = Path::new(source).unwrap();
+        assert_eq!(path.as_string().unwrap(), source);
+    }
+
+    #[test]
+    fn uppercase_cyrillic_is_lowercased() {
+        assert_eq!(Path::normalize("ВЖЛФЦЭЮЯ"), "вжлфцэюя");
+        assert_eq!(Path::new("В").unwrap().as_string().unwrap(), "в");
+    }
+
+    #[test]
+    fn other_cyrillic_letters_are_still_transliterated() {
+        assert_eq!(Path::normalize("б"), "6");
+        assert_eq!(Path::normalize("Привет"), "npuвet");
+    }
+
+    #[test]
+    fn unsupported_unicode_is_dropped() {
+        assert_eq!(Path::normalize("Ҳ€"), "");
+        assert_eq!(Path::new("Ҳ€").unwrap().as_string().unwrap(), "");
+    }
+
+    #[test]
+    fn ascii_encoding_is_unchanged() {
+        assert_eq!(Path::new("abc").unwrap().as_bytes(), &[0x41, 0x14, 0x80]);
     }
 
     #[test]
