@@ -49,3 +49,9 @@ impl Storage {
         Ok(())
     }
 }
+
+impl Storage {
+    pub fn insert<R: Read>(path: &Path, reader: &mut R) -> Result<(), ()> {
+        Ok(())
+    }
+}
