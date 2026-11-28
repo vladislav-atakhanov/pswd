@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-const ALPHABET: &[u8] = b"\0 -./0123456789@_abcdefghijklmnopqrstuvwxyz";
+const ALPHABET: &[u8] = b" -./0123456789@_abcdefghijklmnopqrstuvwxyz";
 
 #[derive(Debug)]
 pub enum CodecError {
@@ -43,29 +43,30 @@ impl Path {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn normalize(input: &str) -> String {
-        crate::transliterate::transliterate(input)
+        let normalized: String = crate::transliterate::transliterate(input)
             .bytes()
             .map(|b| b.to_ascii_lowercase())
-            .filter(|b| ALPHABET[1..].contains(b))
+            .filter(|b| ALPHABET.contains(b))
             .map(char::from)
-            .collect()
+            .collect();
+        normalized.trim_end_matches(' ').to_owned()
     }
-    pub fn new(input: &str) -> Result<Self, CodecError> {
+
+    pub fn new(input: &str) -> Result<(Self, usize), CodecError> {
         let input = Self::normalize(input);
-        let mut out = Vec::with_capacity(input.len() * 6 / 8 + 2);
+        let mut out = Vec::with_capacity(input.len() * 6 / 8 + 1);
         let mut bits = 0u32;
         let mut bit_len = 0u8;
 
-        for ch in input.bytes().chain(std::iter::once(0)) {
-            let index = if ch == 0 {
-                0
-            } else {
-                ALPHABET
-                    .iter()
-                    .position(|&b| b == ch)
-                    .ok_or(CodecError::UnsupportedCharacter(ch))? as u32
-            };
+        for ch in input.bytes() {
+            let index = ALPHABET
+                .iter()
+                .position(|&b| b == ch)
+                .ok_or(CodecError::UnsupportedCharacter(ch))? as u32;
 
             bits = (bits << 6) | index;
             bit_len += 6;
@@ -81,74 +82,142 @@ impl Path {
             out.push((bits << (8 - bit_len)) as u8);
         }
 
-        Ok(Self(out))
+        let len = out.len();
+        Ok((Self(out), len))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::with_capacity(bytes.len() * 8 / 6);
+        let mut bits = 0u32;
+        let mut bit_len = 0u8;
+
+        for &byte in bytes {
+            bits = (bits << 8) | u32::from(byte);
+            bit_len += 8;
+
+            while bit_len >= 6 {
+                bit_len -= 6;
+                let index = ((bits >> bit_len) & 0x3F) as usize;
+                bits &= (1 << bit_len) - 1;
+
+                let Some(&ch) = ALPHABET.get(index) else {
+                    return Err(CodecError::InvalidData);
+                };
+                out.push(ch);
+            }
+        }
+
+        while out.last() == Some(&b' ') {
+            out.pop();
+        }
+
+        Ok(out)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    pub fn from_reader<R: Read>(mut reader: R) -> Result<Self, CodecError> {
-        let mut out = Vec::new();
-        let mut bits = 0u32;
-        let mut bit_len = 0u8;
-        let mut byte = [0u8; 1];
-
-        loop {
-            if reader.read(&mut byte)? == 0 {
-                return Err(CodecError::InvalidData);
+    pub fn from_reader<R: Read>(mut reader: R, len: usize) -> Result<Self, CodecError> {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                CodecError::InvalidData
+            } else {
+                CodecError::Io(e)
             }
-
-            let value = byte[0];
-            out.push(value);
-
-            bits = (bits << 8) | u32::from(value);
-            bit_len += 8;
-
-            while bit_len >= 6 {
-                bit_len -= 6;
-
-                let index = ((bits >> bit_len) & 0x3F) as usize;
-                bits &= (1 << bit_len) - 1;
-
-                if index == 0 {
-                    return Ok(Self(out));
-                }
-
-                if index >= ALPHABET.len() {
-                    return Err(CodecError::InvalidData);
-                }
-            }
-        }
+        })?;
+        Self::decode(&buf)?;
+        Ok(Self(buf))
     }
 
     pub fn as_string(&self) -> Result<String, CodecError> {
-        let mut out = Vec::new();
-        let mut bits = 0u32;
-        let mut bit_len = 0u8;
+        let decoded = Self::decode(&self.0)?;
+        String::from_utf8(decoded).map_err(|_| CodecError::InvalidData)
+    }
+}
 
-        for &byte in &self.0 {
-            bits = (bits << 8) | u32::from(byte);
-            bit_len += 8;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            while bit_len >= 6 {
-                bit_len -= 6;
-
-                let index = ((bits >> bit_len) & 0x3F) as usize;
-                bits &= (1 << bit_len) - 1;
-
-                if index == 0 {
-                    return String::from_utf8(out).map_err(|_| CodecError::InvalidData);
-                }
-
-                let Some(&ch) = ALPHABET.get(index) else {
-                    return Err(CodecError::InvalidData);
-                };
-
-                out.push(ch);
-            }
+    #[test]
+    fn round_trip() {
+        let source = "abcdefghij";
+        for len in 0..=8 {
+            let expected = &source[..len];
+            let (path, encoded_len) = Path::new(expected).unwrap();
+            assert_eq!(encoded_len, path.as_bytes().len(), "len {len}");
+            assert_eq!(path.as_string().unwrap(), expected, "len {len}");
         }
+    }
 
-        Err(CodecError::InvalidData)
+    #[test]
+    fn new_has_no_terminator() {
+        let (path, len) = Path::new("abc").unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(path.as_bytes().len(), 3);
+    }
+
+    #[test]
+    fn internal_space_is_preserved() {
+        let (path, _) = Path::new("a b").unwrap();
+        assert_eq!(path.as_string().unwrap(), "a b");
+    }
+
+    #[test]
+    fn normalize_trims_trailing_spaces() {
+        assert_eq!(Path::normalize("abc  "), "abc");
+    }
+
+    #[test]
+    fn trailing_padding_space_is_trimmed() {
+        for input in ["abc", "abcdefg"] {
+            let (path, len) = Path::new(input).unwrap();
+            assert_eq!(path.as_bytes().len(), len, "input {input}");
+
+            // The unused 6 bits form the padding symbol (index 0 = space).
+            assert_eq!(
+                path.as_bytes().last().copied().unwrap() & 0x3F,
+                0,
+                "input {input}"
+            );
+            assert_eq!(path.as_string().unwrap(), input, "input {input}");
+        }
+    }
+
+    #[test]
+    fn from_reader_reads_exactly_len_bytes() {
+        let (path, len) = Path::new("abc").unwrap();
+        let mut data = path.as_bytes().to_vec();
+        data.extend_from_slice(b"tail");
+
+        let mut reader = &data[..];
+        let decoded = Path::from_reader(&mut reader, len).unwrap();
+
+        assert_eq!(decoded, path);
+        assert_eq!(reader, &b"tail"[..]);
+    }
+
+    #[test]
+    fn truncated_stream_is_invalid() {
+        let (path, len) = Path::new("abc").unwrap();
+        let bytes = &path.as_bytes()[..len - 1];
+        assert!(matches!(
+            Path::from_reader(&mut &bytes[..], len),
+            Err(CodecError::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn invalid_index_is_rejected() {
+        assert!(matches!(
+            Path::from_reader(&mut &[0xFF][..], 1),
+            Err(CodecError::InvalidData)
+        ));
+        assert!(matches!(
+            Path(vec![0xFF]).as_string(),
+            Err(CodecError::InvalidData)
+        ));
     }
 }
