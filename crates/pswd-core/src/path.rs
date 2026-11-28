@@ -2,11 +2,11 @@ use std::io::{self, Read};
 
 // Symbols are packed into 6-bit indices. Keep the existing symbols at their
 // current positions so paths encoded with the ASCII-only alphabet stay valid;
-// the Cyrillic symbols produced by transliteration are appended after 'z'.
+// the Cyrillic symbols produced by transliteration are appended after 'Z'.
 const ALPHABET: &[char] = &[
-    ' ', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '_', 'a', 'b', 'c',
-    'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
-    'w', 'x', 'y', 'z', 'в', 'ж', 'л', 'ф', 'ц', 'э', 'ю', 'я',
+    ' ', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '_', 'A', 'B', 'C',
+    'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+    'W', 'X', 'Y', 'Z', 'Ж', 'Г', 'Λ', 'П', 'Ь', 'Ф', 'Ц', 'Э',
 ];
 
 #[derive(Debug)]
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let source = "abcdefghij";
+        let source = "ABCDEFGHIJ";
         for len in 0..=8 {
             let expected = &source[..len];
             let path = Path::new(expected).unwrap();
@@ -162,18 +162,18 @@ mod tests {
 
     #[test]
     fn internal_space_is_preserved() {
-        let path = Path::new("a b").unwrap();
-        assert_eq!(path.as_string().unwrap(), "a b");
+        let path = Path::new("A B").unwrap();
+        assert_eq!(path.as_string().unwrap(), "A B");
     }
 
     #[test]
     fn normalize_trims_trailing_spaces() {
-        assert_eq!(Path::normalize("abc  "), "abc");
+        assert_eq!(Path::normalize("ABC  "), "ABC");
     }
 
     #[test]
-    fn cyrillic_alphabet_round_trip() {
-        for input in ["в", "ж", "л", "ф", "ц", "э", "ю", "я"] {
+    fn alphabet_symbols_round_trip() {
+        for input in ["Ж", "Г", "Λ", "П", "Ь", "Ф", "Ц", "Э"] {
             assert_eq!(Path::normalize(input), input, "normalize {input}");
             let path = Path::new(input).unwrap();
             assert_eq!(path.as_string().unwrap(), input, "round trip {input}");
@@ -182,38 +182,45 @@ mod tests {
 
     #[test]
     fn mixed_paths_round_trip() {
-        let source = "aв жл фц эюя 123";
+        let source = "AЖ ГΛ ФЦ ЭQ9 123";
         assert_eq!(Path::normalize(source), source);
         let path = Path::new(source).unwrap();
         assert_eq!(path.as_string().unwrap(), source);
     }
 
     #[test]
-    fn uppercase_cyrillic_is_lowercased() {
-        assert_eq!(Path::normalize("ВЖЛФЦЭЮЯ"), "вжлфцэюя");
-        assert_eq!(Path::new("В").unwrap().as_string().unwrap(), "в");
+    fn lowercase_input_is_uppercased() {
+        assert_eq!(Path::normalize("вжлфцэюя"), "BЖΛФЦЭQ9");
+        assert_eq!(Path::new("В").unwrap().as_string().unwrap(), "B");
     }
 
     #[test]
     fn other_cyrillic_letters_are_still_transliterated() {
         assert_eq!(Path::normalize("б"), "6");
-        assert_eq!(Path::normalize("Привет"), "npuвet");
+        assert_eq!(Path::normalize("Мир"), "MUP");
+        assert_eq!(Path::normalize("ЩЫ"), "LLLЬI");
+    }
+
+    #[test]
+    fn punctuation_is_mapped_into_alphabet() {
+        assert_eq!(Path::normalize("а—б\\в"), "A-6/B");
     }
 
     #[test]
     fn unsupported_unicode_is_dropped() {
-        assert_eq!(Path::normalize("Ҳ€"), "");
-        assert_eq!(Path::new("Ҳ€").unwrap().as_string().unwrap(), "");
+        assert_eq!(Path::normalize("Ҳ€$"), "XЭS");
+        assert_eq!(Path::new("Ҳ€$").unwrap().as_string().unwrap(), "XЭS");
     }
 
     #[test]
     fn ascii_encoding_is_unchanged() {
+        assert_eq!(Path::normalize("abc"), "ABC");
         assert_eq!(Path::new("abc").unwrap().as_bytes(), &[0x41, 0x14, 0x80]);
     }
 
     #[test]
     fn trailing_padding_space_is_trimmed() {
-        for input in ["abc", "abcdefg"] {
+        for input in ["ABC", "ABCDEFG"] {
             let path = Path::new(input).unwrap();
             assert_eq!(path.as_bytes().len(), path.len(), "input {input}");
 
