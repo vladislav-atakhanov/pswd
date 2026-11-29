@@ -1,11 +1,10 @@
-mod path;
-mod transliterate;
-pub use path::Path;
+mod pass_name;
+pub use pass_name::PassName;
 
 use std::{
     fs::File,
     io::{Read, Write},
-    path::Path as Path_,
+    path::Path,
 };
 
 pub struct Storage {}
@@ -35,12 +34,12 @@ pub fn verify_magic<R: Read>(reader: &mut R) -> Result<(), StorageError> {
 }
 
 impl Storage {
-    pub fn new(path: &Path_, master_password: &str) -> Result<Self, StorageError> {
+    pub fn new(path: &Path, master_password: &str) -> Result<Self, StorageError> {
         let mut file = std::fs::File::create_new(path).map_err(StorageError::IO)?;
         file.write_all(&PSWD_MAGIC).map_err(StorageError::IO)?;
         Ok(Self {})
     }
-    pub fn open(path: &Path_, master_password: &str) -> Result<Self, StorageError> {
+    pub fn open(path: &Path, master_password: &str) -> Result<Self, StorageError> {
         let mut file = File::open(path).map_err(StorageError::IO)?;
         verify_magic(&mut file)?;
         Ok(Self {})
@@ -51,7 +50,7 @@ impl Storage {
 }
 
 impl Storage {
-    pub fn insert<R: Read>(path: &Path, reader: &mut R) -> Result<(), ()> {
+    pub fn insert<R: Read>(name: &PassName, reader: &mut R) -> Result<(), ()> {
         Ok(())
     }
 }
