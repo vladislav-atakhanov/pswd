@@ -82,13 +82,6 @@ pub(crate) enum Commands {
         force: bool,
     },
 
-    /// Change master password of storage.
-    #[command(name = "passwd")]
-    ChangePassword {
-        old: Option<String>,
-        new: Option<String>,
-    },
-
     /// List passwords.
     #[command(name = "ls")]
     List { target: Option<String> },

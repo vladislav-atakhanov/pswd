@@ -19,7 +19,6 @@ fn run() -> Result<()> {
     use args::Commands::*;
     match args.command {
         Init { storage, master } => init::init(&storage.unwrap_or(args.path), master),
-        ChangePassword { .. } => init::init(&args.path, None),
         List { target } => {
             let storage = open(&args.path)?;
             let target = target.unwrap_or_default();

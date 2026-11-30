@@ -1,4 +1,7 @@
-use std::io::{Error, Result};
+use std::{
+    io::{Error, Result},
+    path::PathBuf,
+};
 
 use pswd_cli::{StoragePath, prompt_password};
 use pswd_core::{MasterPassword, Storage};
@@ -6,7 +9,7 @@ use pswd_core::{MasterPassword, Storage};
 fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Result<MasterPassword> {
     if let Some(password) = master {
         if !password.is_empty() {
-            return Ok(password);
+            return Ok(MasterPassword::from(password));
         }
     }
 
@@ -29,13 +32,27 @@ pub fn init(storage_path: &StoragePath, new_master: Option<MasterPassword>) -> R
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", storage_path);
         let old_master = prompt_password(msg)?;
-        let mut storage = Storage::open(storage_path.as_ref(), &old_master)?;
+        let old = Storage::open(storage_path.as_ref(), &old_master)?;
         let msg = format!("New password for {}: ", storage_path);
         let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
         if new_master == old_master {
             println!("Passwords same")
         } else {
-            storage.change_password(&new_master)?
+            let mut tmp: PathBuf = storage_path.as_ref().to_owned();
+            tmp.as_mut_os_string().push(".new");
+            let mut new = Storage::new(&tmp, &new_master)?;
+            if let Err(e) = old.search("")?.try_for_each(|name| {
+                let name = name.as_str();
+                let mut content = old.read(name)?;
+                new.insert(name, &mut content)
+            }) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&tmp, storage_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
     } else {
         let msg = format!("Password for new storage at {}: ", storage_path);

@@ -31,9 +31,6 @@ impl Storage {
 }
 
 impl Storage {
-    pub fn change_password(&mut self, new_password: &str) -> Result<()> {
-        todo!()
-    }
     pub fn exists(&self, name: &str) -> Result<bool> {
         todo!()
     }
