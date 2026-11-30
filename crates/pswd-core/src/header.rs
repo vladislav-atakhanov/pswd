@@ -19,9 +19,9 @@ impl KdfParameters {
         let mut buf = [0u8; 12];
         reader.read_exact(&mut buf)?;
 
-        let memory_cost = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let time_cost = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let parallelism = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let memory_cost = u32::from_le_bytes(buf[0..4].try_into().map_err(Error::other)?);
+        let time_cost = u32::from_le_bytes(buf[4..8].try_into().map_err(Error::other)?);
+        let parallelism = u32::from_le_bytes(buf[8..12].try_into().map_err(Error::other)?);
 
         Ok(Self {
             memory_cost,
@@ -54,7 +54,7 @@ pub struct Header {
 impl Header {
     pub fn new() -> Result<Self> {
         let mut vault_key = Zeroizing::new([0u8; VAULT_KEY_LEN]);
-        fill(&mut *vault_key).map_err(Error::other)?;
+        fill(&mut *vault_key)?;
 
         Ok(Self {
             version: 1,
@@ -106,10 +106,10 @@ impl Header {
         writer.write_all(&self.version.to_le_bytes())?;
 
         let mut salt = [0u8; SALT_LEN];
-        fill(&mut salt).map_err(Error::other)?;
+        fill(&mut salt)?;
 
         let mut nonce = [0u8; NONCE_LEN];
-        fill(&mut nonce).map_err(Error::other)?;
+        fill(&mut nonce)?;
 
         let ciphertext = encrypt_vault_key(
             master_password,

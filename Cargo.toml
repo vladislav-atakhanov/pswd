@@ -1,7 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/pswd-cli","crates/pswd-core"]
+members = ["crates/pswd-cli", "crates/pswd-core"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[workspace.dependencies]
+getrandom = { version = "0.4.3", features = ["std"] }
