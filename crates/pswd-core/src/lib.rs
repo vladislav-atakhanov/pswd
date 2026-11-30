@@ -1,13 +1,13 @@
+use std::{fs::File, io::Read, path::Path};
+
+mod header;
 mod pass_name;
+use crate::header::Header;
 pub use pass_name::PassName;
 
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-};
-
-pub struct Storage {}
+pub struct Storage {
+    header: Header,
+}
 pub enum StorageError {
     WrongPassword,
     UnknownFileFormat,
@@ -23,26 +23,19 @@ impl StorageError {
     }
 }
 
-pub const PSWD_MAGIC: [u8; 8] = *b"\x89PSWD\r\n\x1a";
-pub fn verify_magic<R: Read>(reader: &mut R) -> Result<(), StorageError> {
-    let mut header = [0u8; 8];
-    reader.read_exact(&mut header).map_err(StorageError::IO)?;
-    if header != PSWD_MAGIC {
-        return Err(StorageError::UnknownFileFormat);
-    }
-    Ok(())
-}
-
 impl Storage {
     pub fn new(path: &Path, master_password: &str) -> Result<Self, StorageError> {
         let mut file = std::fs::File::create_new(path).map_err(StorageError::IO)?;
-        file.write_all(&PSWD_MAGIC).map_err(StorageError::IO)?;
-        Ok(Self {})
+        let header = Header::new().map_err(StorageError::IO)?;
+        header
+            .write_to(&mut file, master_password)
+            .map_err(StorageError::IO)?;
+        Ok(Self { header })
     }
     pub fn open(path: &Path, master_password: &str) -> Result<Self, StorageError> {
         let mut file = File::open(path).map_err(StorageError::IO)?;
-        verify_magic(&mut file)?;
-        Ok(Self {})
+        let header = Header::read_from(&mut file, master_password).map_err(StorageError::IO)?;
+        Ok(Self { header })
     }
     pub fn change_password(&mut self, new_password: &str) -> Result<(), ()> {
         Ok(())
