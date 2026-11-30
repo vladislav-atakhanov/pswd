@@ -1,17 +1,13 @@
-use std::path::PathBuf;
-
 use clap::{Parser, Subcommand};
+use pswd_cli::StoragePath;
 
 #[derive(Debug, Parser)]
 pub(crate) struct PswdArgs {
-    #[arg(short, long, default_value_os_t=default_storage_path(), env="PSWD_VAULT", global=true)]
-    pub(crate) path: PathBuf,
+    #[arg(short, long, default_value_t=StoragePath::default(), env="PSWD_VAULT", global=true)]
+    pub(crate) path: StoragePath,
 
     #[command(subcommand)]
     pub(crate) command: Commands,
-}
-fn default_storage_path() -> PathBuf {
-    dirs::home_dir().unwrap().join(".vault.pswd")
 }
 
 #[derive(Debug, Subcommand)]
@@ -32,7 +28,7 @@ pub(crate) enum Commands {
 
     /// Initialize new password storage with master password, also reencrypt exists.
     Init {
-        storage: Option<PathBuf>,
+        storage: Option<StoragePath>,
         old: Option<String>,
         new: Option<String>,
     },
