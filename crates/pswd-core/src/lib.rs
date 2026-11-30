@@ -9,6 +9,9 @@ mod pass_name;
 use crate::header::Header;
 pub use pass_name::PassName;
 
+use zeroize::Zeroizing;
+pub type MasterPassword = Zeroizing<String>;
+
 pub struct Storage {
     header: Header,
 }
