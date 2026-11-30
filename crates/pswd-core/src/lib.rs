@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{Error, ErrorKind, Read, Result},
     path::Path,
 };
 
@@ -17,42 +17,36 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn new(path: &Path, master_password: &str) -> io::Result<Self> {
+    pub fn new(path: &Path, master_password: &str) -> Result<Self> {
         let mut file = std::fs::File::create_new(path)?;
         let header = Header::new()?;
         header.write_to(&mut file, master_password)?;
         Ok(Self { header })
     }
-    pub fn open(path: &Path, master_password: &str) -> io::Result<Self> {
+    pub fn open(path: &Path, master_password: &str) -> Result<Self> {
         let mut file = File::open(path)?;
         let header = Header::read_from(&mut file, master_password)?;
         Ok(Self { header })
     }
 }
 
-#[derive(Debug)]
-pub enum StorageError {
-    NotFound,
-    Io(std::io::Error),
-}
-
 impl Storage {
-    pub fn change_password(&mut self, new_password: &str) -> io::Result<()> {
+    pub fn change_password(&mut self, new_password: &str) -> Result<()> {
         todo!()
     }
-    pub fn exists(&self, name: &PassName) -> io::Result<bool> {
+    pub fn exists(&self, name: &str) -> Result<bool> {
         todo!()
     }
-    pub fn insert(&mut self, name: &PassName, reader: &mut impl Read) -> io::Result<()> {
+    pub fn insert(&mut self, name: &str, reader: &mut impl Read) -> Result<()> {
         todo!()
     }
-    pub fn search<'a>(&'a self, query: &'a str) -> io::Result<impl Iterator<Item = &'a PassName>> {
+    pub fn search<'a>(&'a self, query: &'a str) -> Result<impl Iterator<Item = &'a PassName>> {
         Ok(std::iter::empty())
     }
-    pub fn read_string(&self, name: &PassName) -> Result<String, StorageError> {
-        if !self.exists(name).map_err(StorageError::Io)? {
-            return Err(StorageError::NotFound);
+    pub fn read(&self, name: &str) -> Result<impl Read> {
+        if !self.exists(name)? {
+            return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
-        todo!()
+        Ok(std::io::empty())
     }
 }
