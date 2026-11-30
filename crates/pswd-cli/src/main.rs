@@ -1,9 +1,10 @@
 mod args;
 mod clipboard;
 mod colors;
+mod generate;
 mod init;
 
-use std::io::{self, BufRead, BufReader, Error, ErrorKind, Result};
+use std::io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, Read, Result};
 
 use args::PswdArgs;
 use clap::Parser;
@@ -73,6 +74,36 @@ fn run() -> Result<()> {
                 Ok(())
             }
         }
+        Generate {
+            name,
+            length,
+            no_symbols,
+            clip,
+            force,
+        } => {
+            let mut storage = open(&args.path)?;
+            let exists = storage.exists(&name)?;
+            if !force && exists {
+                return already_exists(&name);
+            }
+            let password = generate::generate_password(length, true, !no_symbols)?;
+            if exists {
+                let mut reader = replace_first_line(storage.read(&name)?, &password)?;
+                storage.insert(&name, &mut reader)?;
+            } else {
+                storage.insert(&name, &mut password.as_bytes())?;
+            }
+            if clip {
+                clipboard::copy(&name, &password, args.timeout)
+            } else {
+                println!(
+                    "The generated password for {} is: {}",
+                    colors::password(&name),
+                    colors::data(&password)
+                );
+                Ok(())
+            }
+        }
         Insert {
             name,
             content,
@@ -88,10 +119,6 @@ fn run() -> Result<()> {
             Ok(())
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
-        _ => {
-            dbg!(args);
-            Ok(())
-        }
     }
 }
 
@@ -100,4 +127,21 @@ fn already_exists<T>(name: &str) -> Result<T> {
         ErrorKind::AlreadyExists,
         format!("{} already exists", name),
     ))
+}
+
+fn replace_first_line(reader: impl Read, new_first_line: &str) -> io::Result<impl Read> {
+    let mut buf_reader = BufReader::new(reader);
+
+    let mut discarded = String::new();
+    buf_reader.read_line(&mut discarded)?;
+
+    let replacement = if new_first_line.ends_with('\n') {
+        new_first_line.to_string()
+    } else {
+        format!("{}\n", new_first_line)
+    };
+
+    let new_reader = Cursor::new(replacement.into_bytes()).chain(buf_reader);
+
+    Ok(new_reader)
 }

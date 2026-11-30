@@ -760,6 +760,7 @@ dependencies = [
  "clap",
  "colored",
  "dirs",
+ "getrandom 0.4.3",
  "pswd-core",
  "rpassword",
  "sha2",

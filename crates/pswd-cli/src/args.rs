@@ -45,7 +45,7 @@ pub(crate) enum Commands {
         name: String,
 
         #[arg(default_value_t = 24)]
-        length: u8,
+        length: usize,
 
         #[arg(short, long)]
         no_symbols: bool,
