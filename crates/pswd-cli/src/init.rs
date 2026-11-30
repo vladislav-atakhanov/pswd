@@ -1,55 +1,46 @@
-use pswd_cli::StoragePath;
-use pswd_core::Storage;
+use std::io::{Error, Result};
 
-fn get_master_password(master: Option<&str>, r: &str, p: &str) -> Result<String, String> {
+use pswd_cli::{StoragePath, prompt_password};
+use pswd_core::{MasterPassword, Storage};
+
+fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Result<MasterPassword> {
     if let Some(password) = master {
         if !password.is_empty() {
-            return Ok(password.into());
+            return Ok(password);
         }
     }
 
-    let password = rpassword::prompt_password(r).map_err(|e| e.to_string())?;
+    let password = prompt_password(r)?;
 
     if password.is_empty() {
-        return Err("Password cannot be empty".into());
+        return Err(Error::other("Password cannot be empty"));
     }
 
-    let repeat = rpassword::prompt_password(p).map_err(|e| e.to_string())?;
+    let repeat = prompt_password(p)?;
 
     if password != repeat {
-        return Err("Passwords don't match".into());
+        return Err(Error::other("Passwords don't match"));
     }
 
     Ok(password)
 }
 
-pub fn init(
-    storage_path: &StoragePath,
-    old_master: Option<&str>,
-    new_master: Option<&str>,
-) -> Result<(), String> {
-    if std::fs::exists(storage_path).map_err(|e| e.to_string())? {
-        let old = match old_master {
-            Some(p) => p.into(),
-            None => {
-                let msg = format!("Current password for {}: ", storage_path);
-                rpassword::prompt_password(msg).map_err(|e| e.to_string())?
-            }
-        };
-        let mut storage = Storage::open(storage_path.as_ref(), &old).map_err(|e| e.to_string())?;
+pub fn init(storage_path: &StoragePath, new_master: Option<MasterPassword>) -> Result<()> {
+    if std::fs::exists(storage_path)? {
+        let msg = format!("Current password for {}: ", storage_path);
+        let old_master = prompt_password(msg)?;
+        let mut storage = Storage::open(storage_path.as_ref(), &old_master)?;
         let msg = format!("New password for {}: ", storage_path);
-        let new = get_master_password(new_master.as_deref(), &msg, "Repeat new password: ")?;
-        if new == old {
+        let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
+        if new_master == old_master {
             println!("Passwords same")
         } else {
-            storage
-                .change_password(&new)
-                .map_err(|_| "Failed to change password".to_owned())?
+            storage.change_password(&new_master)?
         }
     } else {
         let msg = format!("Password for new storage at {}: ", storage_path);
-        let master = get_master_password(new_master.as_deref(), &msg, "Repeat password: ")?;
-        let _storage = Storage::new(storage_path.as_ref(), &master).map_err(|e| e.to_string())?;
+        let master = get_master_password(new_master, &msg, "Repeat password: ")?;
+        let _storage = Storage::new(storage_path.as_ref(), &master)?;
         println!("New storage initialized at {}", storage_path)
     };
     Ok(())

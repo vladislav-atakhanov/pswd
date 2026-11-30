@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use pswd_cli::StoragePath;
+use pswd_core::MasterPassword;
 
 #[derive(Debug, Parser)]
 pub(crate) struct PswdArgs {
@@ -29,8 +30,7 @@ pub(crate) enum Commands {
     /// Initialize new password storage with master password, also reencrypt exists.
     Init {
         storage: Option<StoragePath>,
-        old: Option<String>,
-        new: Option<String>,
+        master: Option<MasterPassword>,
     },
 
     /// Generate a new password of pass-length.

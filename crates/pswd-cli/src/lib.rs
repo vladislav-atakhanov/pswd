@@ -1,9 +1,22 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
-use pswd_core::Storage;
+use pswd_core::{MasterPassword, Storage};
+
+pub fn open(path: &StoragePath) -> io::Result<Storage> {
+    let master = prompt_password(format!("Current password for {}: ", path))?;
+    Storage::open(path.as_ref(), &master)
+}
+
+pub fn prompt_password(message: impl ToString) -> io::Result<MasterPassword> {
+    let master = rpassword::prompt_password(message)?;
+    Ok(MasterPassword::from(master))
+}
 
 #[derive(Debug, Clone)]
-pub struct StoragePath(pub PathBuf);
+pub struct StoragePath(PathBuf);
 
 impl Default for StoragePath {
     fn default() -> Self {
@@ -91,10 +104,4 @@ mod tests {
         assert_eq!(path.as_ref(), StoragePath::default().as_ref());
         assert!(path.as_ref().is_absolute());
     }
-}
-
-pub fn open(path: &StoragePath) -> Result<Storage, String> {
-    let msg = format!("Current password for {}: ", path);
-    let master = rpassword::prompt_password(msg).map_err(|e| e.to_string())?;
-    Storage::open(path.as_ref(), &master).map_err(|e| e.to_string())
 }

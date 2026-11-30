@@ -1,6 +1,8 @@
 mod args;
 mod init;
 
+use std::io::Result;
+
 use args::PswdArgs;
 use clap::Parser;
 use pswd_cli::open;
@@ -12,24 +14,18 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<()> {
     let args = PswdArgs::parse();
     use args::Commands::*;
     match args.command {
-        Init { storage, old, new } => {
-            let storage = storage.unwrap_or(args.path);
-            init::init(&storage, old.as_deref(), new.as_deref())
-        }
-        ChangePassword { old, new } => init::init(&args.path, old.as_deref(), new.as_deref()),
+        Init { storage, master } => init::init(&storage.unwrap_or(args.path), master),
+        ChangePassword { .. } => init::init(&args.path, None),
         List { target } => {
             let storage = open(&args.path)?;
             let target = target.unwrap_or_default();
-            storage
-                .search(&target)
-                .map_err(|e| e.to_string())?
-                .for_each(|name| {
-                    println!("{}", name.as_str());
-                });
+            storage.search(&target)?.for_each(|name| {
+                println!("{}", name.as_str());
+            });
             Ok(())
         }
         _ => {
