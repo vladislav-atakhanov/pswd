@@ -1,8 +1,9 @@
 mod args;
+mod clipboard;
 mod colors;
 mod init;
 
-use std::io::{Error, ErrorKind, Result};
+use std::io::{self, BufRead, BufReader, Error, ErrorKind, Result};
 
 use args::PswdArgs;
 use clap::Parser;
@@ -54,6 +55,24 @@ fn run() -> Result<()> {
                 }
             })
         }
+        Show { name, clip } => {
+            let storage = open(&args.path)?;
+            let mut reader = storage.read(&name)?;
+
+            if let Some(line) = clip {
+                let buf_reader = BufReader::new(reader);
+                match buf_reader.lines().nth(line.get() - 1) {
+                    Some(Ok(line)) => clipboard::copy(&name, &line, args.timeout),
+                    Some(Err(e)) => Err(e),
+                    None => Err(Error::new(ErrorKind::UnexpectedEof, "File to small")),
+                }
+            } else {
+                let mut stdout = io::stdout().lock();
+                let mut reader = colors::data_from(reader);
+                io::copy(&mut reader, &mut stdout)?;
+                Ok(())
+            }
+        }
         Insert {
             name,
             content,
@@ -68,6 +87,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
         _ => {
             dbg!(args);
             Ok(())

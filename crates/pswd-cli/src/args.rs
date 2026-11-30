@@ -1,14 +1,19 @@
+use std::num::{NonZeroU64, NonZeroUsize};
+
 use clap::{Parser, Subcommand};
 use pswd_cli::StoragePath;
 use pswd_core::MasterPassword;
 
 #[derive(Debug, Parser)]
 pub(crate) struct PswdArgs {
-    #[arg(short, long, default_value_t=StoragePath::default(), env="PSWD_VAULT", global=true)]
+    #[arg(long, env = "PSWD_VAULT", global = true, default_value_t = StoragePath::default())]
     pub(crate) path: StoragePath,
 
     #[command(subcommand)]
     pub(crate) command: Commands,
+
+    #[arg(long, env = "PSWD_CLIP_TIME", global = true, default_value_t = 45)]
+    pub(crate) timeout: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -24,7 +29,7 @@ pub(crate) enum Commands {
             default_missing_value = "1",
             require_equals = true
         )]
-        clip: Option<usize>,
+        clip: Option<NonZeroUsize>,
     },
 
     /// Initialize new password storage with master password, also reencrypt exists.
@@ -89,7 +94,7 @@ pub(crate) enum Commands {
     #[command(hide = true)]
     ClearClipboard {
         #[arg(long)]
-        time: u64,
+        time: NonZeroU64,
 
         #[arg(long)]
         hash: String,
