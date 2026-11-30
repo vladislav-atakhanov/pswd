@@ -1,4 +1,5 @@
 use getrandom::fill;
+use pswd_core::Password;
 
 const ALPHABETS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const NUMBERS: &[u8] = b"0123456789";
@@ -23,7 +24,7 @@ pub fn generate_password(
     length: usize,
     numbers: bool,
     symbols: bool,
-) -> Result<String, getrandom::Error> {
+) -> Result<Password, getrandom::Error> {
     let character_sets: Vec<&[u8]> = match (numbers, symbols) {
         (true, true) => vec![ALPHABETS, NUMBERS, SYMBOLS],
         (true, false) => vec![ALPHABETS, NUMBERS],
@@ -37,7 +38,7 @@ pub fn generate_password(
         (false, false) => &[10],
     };
 
-    let mut password = String::with_capacity(length);
+    let mut password = Password::from(String::with_capacity(length));
 
     for _ in 0..length {
         let set_index = random_index(weights.iter().sum())?;

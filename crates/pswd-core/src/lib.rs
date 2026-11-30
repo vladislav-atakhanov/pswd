@@ -10,7 +10,7 @@ use crate::header::Header;
 pub use pass_name::PassName;
 
 use zeroize::Zeroizing;
-pub type MasterPassword = Zeroizing<String>;
+pub type Password = Zeroizing<String>;
 
 pub struct Storage {
     header: Header,
@@ -39,7 +39,8 @@ impl Storage {
         if self.exists(name)? {
             self.remove(name)?;
         }
-        println!("[insert] {} {:?}", name, std::io::read_to_string(reader)?);
+        let content: Password = std::io::read_to_string(reader)?.into();
+        println!("[insert] {} {:?}", name, content.as_str());
         Ok(())
     }
     pub fn search<'a>(&'a self, query: &'a str) -> Result<impl Iterator<Item = &'a PassName>> {

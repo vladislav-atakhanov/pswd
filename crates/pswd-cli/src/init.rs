@@ -4,14 +4,14 @@ use std::{
 };
 
 use pswd_cli::{StoragePath, prompt_password};
-use pswd_core::{MasterPassword, Storage};
+use pswd_core::{Password, Storage};
 
 use crate::colors;
 
-fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Result<MasterPassword> {
+fn get_master_password(master: Option<Password>, r: &str, p: &str) -> Result<Password> {
     if let Some(password) = master {
         if !password.is_empty() {
-            return Ok(MasterPassword::from(password));
+            return Ok(password);
         }
     }
 
@@ -30,7 +30,7 @@ fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Resu
     Ok(password)
 }
 
-pub fn init(storage_path: &StoragePath, new_master: Option<MasterPassword>) -> Result<()> {
+pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<()> {
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;

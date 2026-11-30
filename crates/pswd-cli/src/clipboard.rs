@@ -1,4 +1,5 @@
 use arboard::Clipboard;
+use pswd_core::Password;
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
@@ -17,6 +18,7 @@ pub fn clear(duration: NonZeroU64, hash: Option<String>) -> Result<()> {
     let Ok(text) = clipboard.get_text() else {
         return Ok(());
     };
+    let text = Password::from(text);
     let should_clear = match hash {
         Some(expected) => sha256(&text) == expected,
         None => true,

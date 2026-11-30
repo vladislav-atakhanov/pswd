@@ -2,7 +2,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use clap::{Parser, Subcommand};
 use pswd_cli::StoragePath;
-use pswd_core::MasterPassword;
+use pswd_core::Password;
 
 #[derive(Debug, Parser)]
 pub(crate) struct PswdArgs {
@@ -35,7 +35,7 @@ pub(crate) enum Commands {
     /// Initialize new password storage with master password, also reencrypt exists.
     Init {
         storage: Option<StoragePath>,
-        master: Option<MasterPassword>,
+        master: Option<Password>,
     },
 
     /// Generate a new password of pass-length.
@@ -62,7 +62,11 @@ pub(crate) enum Commands {
     #[command(alias = "add")]
     Insert {
         name: String,
-        content: Option<String>,
+        content: Option<Password>,
+
+        /// Read multi-line contents until EOF.
+        #[arg(short, long, alias = "multi-line")]
+        multiline: bool,
 
         #[arg(short, long)]
         force: bool,

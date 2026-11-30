@@ -4,16 +4,16 @@ use std::{
 };
 mod colors;
 
-use pswd_core::{MasterPassword, Storage};
+use pswd_core::{Password, Storage};
 
 pub fn open(path: &StoragePath) -> io::Result<Storage> {
     let master = prompt_password(format!("Current password for {}: ", colors::path(path)))?;
     Storage::open(path.as_ref(), &master)
 }
 
-pub fn prompt_password(message: impl ToString) -> io::Result<MasterPassword> {
+pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
     let master = rpassword::prompt_password(message)?;
-    Ok(MasterPassword::from(master))
+    Ok(Password::from(master))
 }
 
 #[derive(Debug, Clone)]

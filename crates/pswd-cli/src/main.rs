@@ -4,11 +4,12 @@ mod colors;
 mod generate;
 mod init;
 
-use std::io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, Read, Result};
+use std::io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result};
 
 use args::PswdArgs;
 use clap::Parser;
 use pswd_cli::open;
+use pswd_core::Password;
 
 fn main() {
     if let Err(e) = run() {
@@ -58,15 +59,19 @@ fn run() -> Result<()> {
         }
         Show { name, clip } => {
             let storage = open(&args.path)?;
-            let mut reader = storage.read(&name)?;
+            let reader = storage.read(&name)?;
 
             if let Some(line) = clip {
-                let buf_reader = BufReader::new(reader);
-                match buf_reader.lines().nth(line.get() - 1) {
-                    Some(Ok(line)) => clipboard::copy(&name, &line, args.timeout),
-                    Some(Err(e)) => Err(e),
-                    None => Err(Error::new(ErrorKind::UnexpectedEof, "File to small")),
+                let mut buf_reader = BufReader::new(reader);
+                let mut content = Password::default();
+                for _ in 0..line.get() {
+                    content.clear();
+                    if buf_reader.read_line(&mut content)? == 0 {
+                        return Err(Error::new(ErrorKind::UnexpectedEof, "File to small"));
+                    }
                 }
+                trim_line_ending(&mut content);
+                clipboard::copy(&name, &content, args.timeout)
             } else {
                 let mut stdout = io::stdout().lock();
                 let mut reader = colors::data_from(reader);
@@ -107,16 +112,18 @@ fn run() -> Result<()> {
         Insert {
             name,
             content,
+            multiline,
             force,
         } => {
             let mut storage = open(&args.path)?;
             if !force && storage.exists(&name)? {
                 return already_exists(&name);
             }
-            if let Some(content) = content {
-                return storage.insert(&name, &mut content.as_bytes());
-            }
-            Ok(())
+            let content = match content {
+                Some(content) => content,
+                None => read_insert_content(&name, multiline)?,
+            };
+            storage.insert(&name, &mut content.as_bytes())
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
     }
@@ -129,19 +136,51 @@ fn already_exists<T>(name: &str) -> Result<T> {
     ))
 }
 
+fn trim_line_ending(line: &mut Password) {
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+}
+
+fn read_insert_content(name: &str, multiline: bool) -> Result<Password> {
+    let stdin = io::stdin();
+
+    if multiline {
+        if stdin.is_terminal() {
+            println!("Enter contents of {name} and press Ctrl+D when finished:");
+            println!();
+        }
+        let mut content = Password::default();
+        stdin.lock().read_to_string(&mut content)?;
+        return Ok(content);
+    }
+
+    if stdin.is_terminal() {
+        return rpassword::prompt_password(format!("Enter password for {name}: "))
+            .map(Password::from);
+    }
+
+    let mut content = Password::default();
+    stdin.lock().read_line(&mut content)?;
+    trim_line_ending(&mut content);
+    Ok(content)
+}
+
 fn replace_first_line(reader: impl Read, new_first_line: &str) -> io::Result<impl Read> {
     let mut buf_reader = BufReader::new(reader);
 
-    let mut discarded = String::new();
+    let mut discarded = Password::default();
     buf_reader.read_line(&mut discarded)?;
 
-    let replacement = if new_first_line.ends_with('\n') {
-        new_first_line.to_string()
-    } else {
-        format!("{}\n", new_first_line)
-    };
+    let mut replacement = Password::from(new_first_line.to_string());
+    if !new_first_line.ends_with('\n') {
+        replacement.push('\n');
+    }
 
-    let new_reader = Cursor::new(replacement.into_bytes()).chain(buf_reader);
+    let new_reader = Cursor::new(replacement).chain(buf_reader);
 
     Ok(new_reader)
 }
