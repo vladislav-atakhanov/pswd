@@ -32,18 +32,38 @@ impl Storage {
 
 impl Storage {
     pub fn exists(&self, name: &str) -> Result<bool> {
-        todo!()
+        println!("[exists] {}", name);
+        Ok(true)
     }
     pub fn insert(&mut self, name: &str, reader: &mut impl Read) -> Result<()> {
-        todo!()
+        if self.exists(name)? {
+            self.remove(name)?;
+        }
+        println!("[insert] {} {:?}", name, std::io::read_to_string(reader)?);
+        Ok(())
     }
     pub fn search<'a>(&'a self, query: &'a str) -> Result<impl Iterator<Item = &'a PassName>> {
         Ok(std::iter::empty())
     }
-    pub fn read(&self, name: &str) -> Result<impl Read> {
+    pub fn read(&self, name: &str) -> Result<impl Read + use<>> {
         if !self.exists(name)? {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
-        Ok(std::io::empty())
+
+        println!("[read] {}", name);
+        Ok("a\nb\nc".as_bytes())
+    }
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        if !self.exists(name)? {
+            return Err(Error::new(ErrorKind::NotFound, "Not found"));
+        }
+        println!("[remove] {}", name);
+        Ok(())
+    }
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<()> {
+        let mut content = self.read(old)?;
+        self.insert(new, &mut content)?;
+        self.remove(old)?;
+        Ok(())
     }
 }
