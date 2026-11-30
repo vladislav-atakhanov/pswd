@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use pswd_core::Storage;
+
 #[derive(Debug, Clone)]
 pub struct StoragePath(pub PathBuf);
 
@@ -89,4 +91,10 @@ mod tests {
         assert_eq!(path.as_ref(), StoragePath::default().as_ref());
         assert!(path.as_ref().is_absolute());
     }
+}
+
+pub fn open(path: &StoragePath) -> Result<Storage, String> {
+    let msg = format!("Current password for {}: ", path);
+    let master = rpassword::prompt_password(msg).map_err(|e| e.to_string())?;
+    Storage::open(path.as_ref(), &master).map_err(|e| e.to_string())
 }

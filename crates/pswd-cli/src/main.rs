@@ -3,6 +3,7 @@ mod init;
 
 use args::PswdArgs;
 use clap::Parser;
+use pswd_cli::open;
 
 fn main() {
     if let Err(e) = run() {
@@ -20,6 +21,17 @@ fn run() -> Result<(), String> {
             init::init(&storage, old.as_deref(), new.as_deref())
         }
         ChangePassword { old, new } => init::init(&args.path, old.as_deref(), new.as_deref()),
+        List { target } => {
+            let storage = open(&args.path)?;
+            let target = target.unwrap_or_default();
+            storage
+                .search(&target)
+                .map_err(|e| e.to_string())?
+                .for_each(|name| {
+                    println!("{}", name.as_str());
+                });
+            Ok(())
+        }
         _ => {
             dbg!(args);
             Ok(())
