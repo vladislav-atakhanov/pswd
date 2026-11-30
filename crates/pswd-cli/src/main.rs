@@ -1,4 +1,5 @@
 mod args;
+mod colors;
 mod init;
 
 use std::io::Result;

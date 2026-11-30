@@ -1,12 +1,13 @@
 use std::{
-    io,
+    io::{self},
     path::{Path, PathBuf},
 };
+mod colors;
 
 use pswd_core::{MasterPassword, Storage};
 
 pub fn open(path: &StoragePath) -> io::Result<Storage> {
-    let master = prompt_password(format!("Current password for {}: ", path))?;
+    let master = prompt_password(format!("Current password for {}: ", colors::path(path)))?;
     Storage::open(path.as_ref(), &master)
 }
 

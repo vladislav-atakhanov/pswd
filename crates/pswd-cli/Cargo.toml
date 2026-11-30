@@ -12,3 +12,4 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 dirs = "7.0.0"
 rpassword = "7.5.5"
 pswd-core = { path = "../pswd-core" }
+colored = "3.1.1"

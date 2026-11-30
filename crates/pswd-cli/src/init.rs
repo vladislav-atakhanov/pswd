@@ -6,6 +6,8 @@ use std::{
 use pswd_cli::{StoragePath, prompt_password};
 use pswd_core::{MasterPassword, Storage};
 
+use crate::colors;
+
 fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Result<MasterPassword> {
     if let Some(password) = master {
         if !password.is_empty() {
@@ -30,10 +32,10 @@ fn get_master_password(master: Option<MasterPassword>, r: &str, p: &str) -> Resu
 
 pub fn init(storage_path: &StoragePath, new_master: Option<MasterPassword>) -> Result<()> {
     if std::fs::exists(storage_path)? {
-        let msg = format!("Current password for {}: ", storage_path);
+        let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;
         let old = Storage::open(storage_path.as_ref(), &old_master)?;
-        let msg = format!("New password for {}: ", storage_path);
+        let msg = format!("New password for {}: ", colors::path(storage_path));
         let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
         if new_master == old_master {
             println!("Passwords same")
@@ -55,10 +57,13 @@ pub fn init(storage_path: &StoragePath, new_master: Option<MasterPassword>) -> R
             }
         }
     } else {
-        let msg = format!("Password for new storage at {}: ", storage_path);
+        let msg = format!(
+            "Password for new storage at {}: ",
+            colors::path(storage_path)
+        );
         let master = get_master_password(new_master, &msg, "Repeat password: ")?;
         let _storage = Storage::new(storage_path.as_ref(), &master)?;
-        println!("New storage initialized at {}", storage_path)
+        println!("New storage initialized at {}", colors::path(storage_path))
     };
     Ok(())
 }
