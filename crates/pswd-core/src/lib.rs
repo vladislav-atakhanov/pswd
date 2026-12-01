@@ -20,7 +20,7 @@ impl Storage {
     pub fn new(path: &Path, master_password: &str) -> Result<Self> {
         let mut file = std::fs::File::create_new(path)?;
         let header = Header::new()?;
-        header.write_to(&mut file, master_password)?;
+        header.write_all(&mut file, master_password)?;
         Ok(Self { header })
     }
     pub fn open(path: &Path, master_password: &str) -> Result<Self> {
