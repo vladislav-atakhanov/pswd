@@ -3,16 +3,18 @@ use std::{
     path::PathBuf,
 };
 
-use pswd_cli::{StoragePath, prompt_password};
 use pswd_core::{Password, Storage};
 
-use crate::colors;
+use crate::{
+    colors,
+    utils::{StoragePath, prompt_password},
+};
 
 fn get_master_password(master: Option<Password>, r: &str, p: &str) -> Result<Password> {
-    if let Some(password) = master {
-        if !password.is_empty() {
-            return Ok(password);
-        }
+    if let Some(password) = master
+        && !password.is_empty()
+    {
+        return Ok(password);
     }
 
     let password = prompt_password(r)?;

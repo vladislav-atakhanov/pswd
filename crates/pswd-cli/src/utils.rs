@@ -2,12 +2,13 @@ use std::{
     io::{self},
     path::{Path, PathBuf},
 };
-mod colors;
 
 use pswd_core::{Password, Storage};
 
+use crate::colors;
+
 pub fn open(path: &StoragePath) -> io::Result<Storage> {
-    let master = prompt_password(format!("Current password for {}: ", colors::path(path)))?;
+    let master = prompt_password(format!("Password for {}: ", colors::path(path)))?;
     Storage::open(path.as_ref(), &master)
 }
 
@@ -31,10 +32,10 @@ impl Default for StoragePath {
 
 impl std::fmt::Display for StoragePath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(home) = dirs::home_dir() {
-            if let Ok(relative) = self.0.strip_prefix(&home) {
-                return Path::new("~").join(relative).display().fmt(f);
-            }
+        if let Some(home) = dirs::home_dir()
+            && let Ok(relative) = self.0.strip_prefix(&home)
+        {
+            return Path::new("~").join(relative).display().fmt(f);
         }
         self.0.display().fmt(f)
     }
@@ -50,10 +51,10 @@ impl std::str::FromStr for StoragePath {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let path = Path::new(s);
-        if let Ok(rest) = path.strip_prefix("~") {
-            if let Some(home) = dirs::home_dir() {
-                return Ok(Self(home.join(rest)));
-            }
+        if let Ok(rest) = path.strip_prefix("~")
+            && let Some(home) = dirs::home_dir()
+        {
+            return Ok(Self(home.join(rest)));
         }
         Ok(Self(path.into()))
     }

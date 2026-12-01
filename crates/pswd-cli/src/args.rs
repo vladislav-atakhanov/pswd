@@ -1,7 +1,8 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use clap::{Parser, Subcommand};
-use pswd_cli::StoragePath;
+
+use crate::utils::StoragePath;
 use pswd_core::Password;
 
 #[derive(Debug, Parser)]
@@ -93,7 +94,9 @@ pub(crate) enum Commands {
 
     /// List passwords.
     #[command(name = "ls")]
-    List { target: Option<String> },
+    List {
+        target: Option<String>,
+    },
 
     #[command(hide = true)]
     ClearClipboard {

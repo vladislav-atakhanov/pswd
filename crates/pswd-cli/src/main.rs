@@ -3,13 +3,14 @@ mod clipboard;
 mod colors;
 mod generate;
 mod init;
+mod utils;
 
 use std::io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result};
 
 use args::PswdArgs;
 use clap::Parser;
-use pswd_cli::open;
 use pswd_core::Password;
+use utils::open;
 
 fn main() {
     if let Err(e) = run() {
