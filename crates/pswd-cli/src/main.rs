@@ -5,7 +5,10 @@ mod generate;
 mod init;
 mod utils;
 
-use std::io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result};
+use std::{
+    io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use args::PswdArgs;
 use clap::Parser;
@@ -28,7 +31,9 @@ fn run() -> Result<()> {
             let storage = open(&args.path)?;
             let target = target.unwrap_or_default();
             let names = storage.search(&target)?;
-            let count = names.inspect(|name| println!("{}", name.as_str())).count();
+            let count = names
+                .inspect(|(name, ..)| println!("{}", name.as_str()))
+                .count();
             if count > 0 {
                 return Ok(());
             }
@@ -93,11 +98,14 @@ fn run() -> Result<()> {
                 return already_exists(&name);
             }
             let password = generate::generate_password(length, true, !no_symbols)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(Error::other)?;
             if exists {
                 let mut reader = replace_first_line(storage.read(&name)?, &password)?;
-                storage.insert(&name, &mut reader)?;
+                storage.insert(&name, &mut reader, now)?;
             } else {
-                storage.insert(&name, &mut password.as_bytes())?;
+                storage.insert(&name, &mut password.as_bytes(), now)?;
             }
             if clip {
                 clipboard::copy(&name, &password, args.timeout)
@@ -124,7 +132,10 @@ fn run() -> Result<()> {
                 Some(content) => content,
                 None => read_insert_content(&name, multiline)?,
             };
-            storage.insert(&name, &mut content.as_bytes())
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(Error::other)?;
+            storage.insert(&name, &mut content.as_bytes(), now)
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
     }

@@ -39,24 +39,23 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
         let old = Storage::open(storage_path.as_ref(), &old_master)?;
         let msg = format!("New password for {}: ", colors::path(storage_path));
         let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
-        if new_master == old_master {
-            println!("Passwords same")
-        } else {
-            let mut tmp: PathBuf = storage_path.as_ref().to_owned();
-            tmp.as_mut_os_string().push(".new");
-            let mut new = Storage::new(&tmp, &new_master)?;
-            if let Err(e) = old.search("")?.try_for_each(|name| {
-                let name = name.as_str();
-                let mut content = old.read(name)?;
-                new.insert(name, &mut content)
-            }) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-            if let Err(e) = std::fs::rename(&tmp, storage_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
+
+        let mut tmp: PathBuf = storage_path.as_ref().to_owned();
+        tmp.as_mut_os_string().push(".new");
+        let mut new = Storage::new(&tmp, &new_master)?;
+        if let Err(e) = old.search("")?.try_for_each(|(name, modified_at)| {
+            let name = name.as_str();
+            let mut content = old.read(name)?;
+            new.insert(name, &mut content, modified_at)?;
+            println!("{} reencrypted", colors::password(name));
+            Ok(())
+        }) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, storage_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
     } else {
         let msg = format!(
