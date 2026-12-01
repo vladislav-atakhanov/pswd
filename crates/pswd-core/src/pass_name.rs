@@ -1,6 +1,6 @@
 use std::{
     hash::{Hash, Hasher},
-    io::{self, Read, Write},
+    io::{self, Error, ErrorKind, Read, Result, Write},
 };
 
 #[derive(Debug, Clone)]
@@ -22,13 +22,10 @@ impl PassName {
         value.to_lowercase()
     }
 
-    pub fn read_from<R: Read>(reader: &mut R, len: usize) -> io::Result<Self> {
+    pub fn read_from<R: Read>(reader: &mut R, len: usize) -> Result<Self> {
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes)?;
-
-        let value =
-            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
+        let value = String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         Ok(Self::new(value))
     }
 
