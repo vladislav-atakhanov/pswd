@@ -4,7 +4,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use getrandom::fill;
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const PSWD_MAGIC: [u8; 8] = *b"\x89PSWD\r\n\x1a";
@@ -14,17 +14,13 @@ const NONCE_LEN: usize = 24;
 const VAULT_KEY_LEN: usize = 32;
 const VAULT_KEY_TAG_LEN: usize = 16;
 const ENCRYPTED_VAULT_KEY_LEN: usize = VAULT_KEY_LEN + VAULT_KEY_TAG_LEN;
-const FLAGS_LEN: usize = 3;
-const FLAGS_OFFSET: u64 = 9;
-const ROOT_A_OFFSET: u64 = 12;
-const ROOT_B_OFFSET: u64 = 20;
-const ROOT_FLAG_MASK: u8 = 0x80;
+const RESERVED_LEN: usize = 19;
+const KDF_LEN: usize = 12;
+const VAULT_KEY_AAD_LEN: usize = PSWD_MAGIC.len() + 1 + SALT_LEN + KDF_LEN + NONCE_LEN;
 
 pub struct Header {
     pub version: u8,
-    flags: [u8; FLAGS_LEN],
-    root_a: u64,
-    root_b: u64,
+    reserved: [u8; RESERVED_LEN],
     pub vault_key: Zeroizing<[u8; VAULT_KEY_LEN]>,
     pub kdf_parameters: KdfParameters,
 }
@@ -36,9 +32,7 @@ impl Header {
 
         Ok(Self {
             version: VERSION,
-            flags: [0u8; FLAGS_LEN],
-            root_a: 0,
-            root_b: 0,
+            reserved: [0u8; RESERVED_LEN],
             vault_key,
             kdf_parameters: KdfParameters {
                 memory_cost: 64 * 1024,
@@ -62,14 +56,8 @@ impl Header {
             ));
         }
 
-        let mut flags = [0u8; FLAGS_LEN];
-        reader.read_exact(&mut flags)?;
-
-        let mut root_a = [0u8; 8];
-        reader.read_exact(&mut root_a)?;
-
-        let mut root_b = [0u8; 8];
-        reader.read_exact(&mut root_b)?;
+        let mut reserved = [0u8; RESERVED_LEN];
+        reader.read_exact(&mut reserved)?;
 
         let mut salt = [0u8; SALT_LEN];
         reader.read_exact(&mut salt)?;
@@ -82,40 +70,27 @@ impl Header {
         let mut ciphertext = [0u8; ENCRYPTED_VAULT_KEY_LEN];
         reader.read_exact(&mut ciphertext)?;
 
-        let vault_key =
-            decrypt_vault_key(master_password, &salt, &kdf_parameters, &nonce, &ciphertext)?;
+        let vault_key = decrypt_vault_key(
+            master_password,
+            version,
+            &salt,
+            &kdf_parameters,
+            &nonce,
+            &ciphertext,
+        )?;
 
         Ok(Self {
             version,
-            flags,
-            root_a: u64::from_le_bytes(root_a),
-            root_b: u64::from_le_bytes(root_b),
+            reserved,
             vault_key,
             kdf_parameters,
         })
     }
 
-    pub fn write_root<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
-        writer.seek(SeekFrom::Start(FLAGS_OFFSET))?;
-        writer.write_all(&self.flags)?;
-
-        let root_offset = if self.is_root_a() {
-            ROOT_A_OFFSET
-        } else {
-            ROOT_B_OFFSET
-        };
-        writer.seek(SeekFrom::Start(root_offset))?;
-        writer.write_all(&self.root().to_le_bytes())?;
-
-        Ok(())
-    }
-
     pub fn write_all(&self, writer: &mut impl Write, master_password: &str) -> Result<()> {
         writer.write_all(&PSWD_MAGIC)?;
         writer.write_all(&self.version.to_le_bytes())?;
-        writer.write_all(&self.flags)?;
-        writer.write_all(&self.root_a.to_le_bytes())?;
-        writer.write_all(&self.root_b.to_le_bytes())?;
+        writer.write_all(&self.reserved)?;
 
         let mut salt = [0u8; SALT_LEN];
         fill(&mut salt)?;
@@ -125,6 +100,7 @@ impl Header {
 
         let ciphertext = encrypt_vault_key(
             master_password,
+            self.version,
             &salt,
             &self.kdf_parameters,
             &nonce,
@@ -136,27 +112,6 @@ impl Header {
         writer.write_all(&nonce)?;
         writer.write_all(&ciphertext)?;
         Ok(())
-    }
-
-    fn is_root_a(&self) -> bool {
-        (self.flags[0] & ROOT_FLAG_MASK) != 0
-    }
-
-    pub fn update_root(&mut self, root: u64) {
-        if self.is_root_a() {
-            self.root_b = root
-        } else {
-            self.root_a = root
-        }
-        self.flags[0] ^= ROOT_FLAG_MASK;
-    }
-
-    pub fn root(&self) -> u64 {
-        if self.is_root_a() {
-            self.root_a
-        } else {
-            self.root_b
-        }
     }
 }
 
@@ -225,8 +180,26 @@ fn derive_key(
     Ok(derived_key)
 }
 
+fn vault_key_aad(
+    version: u8,
+    salt: &[u8; SALT_LEN],
+    kdf_parameters: &KdfParameters,
+    nonce: &[u8; NONCE_LEN],
+) -> [u8; VAULT_KEY_AAD_LEN] {
+    let mut aad = [0u8; VAULT_KEY_AAD_LEN];
+    aad[..PSWD_MAGIC.len()].copy_from_slice(&PSWD_MAGIC);
+    aad[8] = version;
+    aad[9..9 + SALT_LEN].copy_from_slice(salt);
+    aad[25..29].copy_from_slice(&kdf_parameters.memory_cost.to_le_bytes());
+    aad[29..33].copy_from_slice(&kdf_parameters.time_cost.to_le_bytes());
+    aad[33..37].copy_from_slice(&kdf_parameters.parallelism.to_le_bytes());
+    aad[37..37 + NONCE_LEN].copy_from_slice(nonce);
+    aad
+}
+
 fn encrypt_vault_key(
     master_password: &str,
+    version: u8,
     salt: &[u8; SALT_LEN],
     kdf_parameters: &KdfParameters,
     nonce: &[u8; NONCE_LEN],
@@ -234,6 +207,7 @@ fn encrypt_vault_key(
 ) -> Result<[u8; ENCRYPTED_VAULT_KEY_LEN]> {
     let derived_key = derive_key(master_password, salt, kdf_parameters)?;
     let cipher = XChaCha20Poly1305::new(derived_key.as_ref().into());
+    let aad = vault_key_aad(version, salt, kdf_parameters, nonce);
     let nonce = XNonce::from_slice(nonce);
 
     let ciphertext = cipher
@@ -241,7 +215,7 @@ fn encrypt_vault_key(
             nonce,
             Payload {
                 msg: vault_key,
-                aad: &PSWD_MAGIC,
+                aad: &aad,
             },
         )
         .map_err(|e| Error::other(e.to_string()))?;
@@ -253,6 +227,7 @@ fn encrypt_vault_key(
 
 fn decrypt_vault_key(
     master_password: &str,
+    version: u8,
     salt: &[u8; SALT_LEN],
     kdf_parameters: &KdfParameters,
     nonce: &[u8; NONCE_LEN],
@@ -260,6 +235,7 @@ fn decrypt_vault_key(
 ) -> Result<Zeroizing<[u8; VAULT_KEY_LEN]>> {
     let derived_key = derive_key(master_password, salt, kdf_parameters)?;
     let cipher = XChaCha20Poly1305::new(derived_key.as_ref().into());
+    let aad = vault_key_aad(version, salt, kdf_parameters, nonce);
     let nonce = XNonce::from_slice(nonce);
 
     let mut plaintext = cipher
@@ -267,7 +243,7 @@ fn decrypt_vault_key(
             nonce,
             Payload {
                 msg: ciphertext,
-                aad: &PSWD_MAGIC,
+                aad: &aad,
             },
         )
         .map_err(|_| Error::new(ErrorKind::InvalidData, "Wrong password or corrupted header"))?;
@@ -297,23 +273,24 @@ mod tests {
         let read = Header::read_from(&mut cursor, "master").unwrap();
 
         assert_eq!(read.version, header.version);
-        assert_eq!(read.flags, header.flags);
-        assert_eq!(read.root_a, header.root_a);
-        assert_eq!(read.root_b, header.root_b);
+        assert_eq!(read.reserved, [0u8; RESERVED_LEN]);
+        assert_eq!(read.kdf_parameters, header.kdf_parameters);
         assert_eq!(*read.vault_key, *header.vault_key);
     }
 
     #[test]
-    fn root_update_round_trip() {
-        let mut header = Header::new().unwrap();
-        let mut cursor = Cursor::new(Vec::new());
-        header.write_all(&mut cursor, "master").unwrap();
+    fn aad_tamper_is_rejected() {
+        let header = Header::new().unwrap();
+        let mut buf = Vec::new();
+        header.write_all(&mut buf, "master").unwrap();
 
-        header.update_root(42);
-        header.write_root(&mut cursor).unwrap();
-
-        cursor.set_position(0);
-        let read = Header::read_from(&mut cursor, "master").unwrap();
-        assert_eq!(read.root(), 42);
+        for offset in [28, 44, 56] {
+            let mut tampered = buf.clone();
+            tampered[offset] ^= 1;
+            let error = Header::read_from(&mut Cursor::new(tampered), "master")
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
     }
 }
