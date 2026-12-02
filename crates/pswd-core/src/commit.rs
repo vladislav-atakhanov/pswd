@@ -10,8 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::header::PSWD_MAGIC;
 
-pub const COMMIT_A_OFFSET: u64 = 4096;
-pub const COMMIT_B_OFFSET: u64 = 8192;
+pub const COMMIT_A_OFFSET: u64 = 128;
+pub const COMMIT_B_OFFSET: u64 = 160;
 pub const COMMIT_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

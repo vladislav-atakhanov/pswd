@@ -8,7 +8,7 @@ use std::io::{Error, ErrorKind, Read, Result, Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const PSWD_MAGIC: [u8; 8] = *b"\x89PSWD\r\n\x1a";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const VAULT_KEY_LEN: usize = 32;

@@ -485,7 +485,7 @@ fn check_input_size(bytes: &[u8]) -> Result<()> {
 }
 
 fn valid_page_offset(offset: u64) -> bool {
-    offset >= crate::DATA_START && offset.is_multiple_of(PAGE_SIZE as u64)
+    offset >= crate::DATA_START && (offset - crate::DATA_START).is_multiple_of(PAGE_SIZE as u64)
 }
 
 fn validate_sorted<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<()> {

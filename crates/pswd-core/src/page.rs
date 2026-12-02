@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::StorageBackend;
 
 pub const PAGE_SIZE: usize = 4096;
-pub const DATA_START: u64 = PAGE_SIZE as u64 * 3;
+pub const DATA_START: u64 = 192;
 const HEADER_LEN: usize = 1 + 8 + 4 + 24;
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
@@ -60,10 +60,14 @@ impl PageStore {
             .map_err(|_| Error::other("Could not derive data page key"))?;
 
         let len = backend.len()?;
-        let next_offset = len
-            .max(DATA_START)
-            .checked_add(PAGE_SIZE as u64 - 1)
-            .map(|len| len / PAGE_SIZE as u64 * PAGE_SIZE as u64)
+        let relative_len = len.max(DATA_START) - DATA_START;
+        let next_offset = DATA_START
+            .checked_add(
+                relative_len
+                    .checked_add(PAGE_SIZE as u64 - 1)
+                    .map(|len| len / PAGE_SIZE as u64 * PAGE_SIZE as u64)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Backend length overflow"))?,
+            )
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Backend length overflow"))?;
 
         Ok(Self {
@@ -130,7 +134,7 @@ impl PageStore {
         expected_generation: u64,
         expected_chunk_index: u32,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if offset < DATA_START || !offset.is_multiple_of(PAGE_SIZE as u64) {
+        if offset < DATA_START || !(offset - DATA_START).is_multiple_of(PAGE_SIZE as u64) {
             return Err(invalid_page());
         }
         let end = offset
@@ -191,7 +195,7 @@ impl PageStore {
         backend: &mut B,
         offset: u64,
     ) -> Result<u64> {
-        if offset < DATA_START || !offset.is_multiple_of(PAGE_SIZE as u64) {
+        if offset < DATA_START || !(offset - DATA_START).is_multiple_of(PAGE_SIZE as u64) {
             return Err(invalid_page());
         }
         let end = offset.checked_add(9).ok_or_else(invalid_page)?;
@@ -337,8 +341,18 @@ mod tests {
 
     #[test]
     fn allocation_offsets_and_size_validation() {
+        assert_eq!(DATA_START, 192);
+        assert_eq!(crate::commit::COMMIT_A_OFFSET, 128);
+        assert_eq!(crate::commit::COMMIT_B_OFFSET, 160);
         let (mut backend, mut store) = store();
         assert_eq!(store.next_offset(), DATA_START);
+        let unaligned_backend = Cursor::new(vec![0; (DATA_START + 1) as usize]);
+        assert_eq!(
+            PageStore::new(&mut unaligned_backend.clone(), &KEY)
+                .unwrap()
+                .next_offset(),
+            DATA_START + PAGE_SIZE as u64
+        );
         let first = store
             .alloc_write(&mut backend, PageKind::Data, GENERATION, 0, b"one")
             .unwrap();
