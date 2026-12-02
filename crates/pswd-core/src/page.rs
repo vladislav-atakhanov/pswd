@@ -186,6 +186,32 @@ impl PageStore {
         self.next_offset
     }
 
+    pub(crate) fn generation_at<B: StorageBackend>(
+        &self,
+        backend: &mut B,
+        offset: u64,
+    ) -> Result<u64> {
+        if offset < DATA_START || !offset.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(invalid_page());
+        }
+        let end = offset.checked_add(9).ok_or_else(invalid_page)?;
+        if end > backend.len()? {
+            return Err(invalid_page());
+        }
+        let mut header = [0u8; 9];
+        backend.seek(SeekFrom::Start(offset))?;
+        backend.read_exact(&mut header).map_err(|error| {
+            if error.kind() == ErrorKind::UnexpectedEof {
+                invalid_page()
+            } else {
+                error
+            }
+        })?;
+        Ok(u64::from_le_bytes(
+            header[1..9].try_into().map_err(|_| invalid_page())?,
+        ))
+    }
+
     fn key(&self, kind: PageKind) -> &Zeroizing<[u8; 32]> {
         match kind {
             PageKind::TreeLeaf | PageKind::TreeInternal => &self.tree_key,

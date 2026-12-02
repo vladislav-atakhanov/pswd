@@ -1,5 +1,5 @@
 use std::{
-    io::{Error, ErrorKind, Read, Result, SeekFrom},
+    io::{Cursor, Error, ErrorKind, Read, Result, SeekFrom},
     time::Duration,
 };
 
@@ -117,10 +117,33 @@ impl<B: StorageBackend> Storage<B> {
 }
 
 impl<B: StorageBackend> Storage<B> {
-    pub fn exists(&self, name: &str) -> Result<bool> {
-        println!("[exists] {}", name);
-        Ok(true)
+    fn entry(&mut self, name: &str) -> Result<Option<tree::TreeEntry>> {
+        let root = self.root();
+        let generation = self.generation();
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        tree::lookup(&mut self.backend, &page_store, root, generation, name)
     }
+
+    fn read_entry(&mut self, entry: &tree::TreeEntry) -> Result<Zeroizing<Vec<u8>>> {
+        if entry.length == 0 {
+            return Ok(Zeroizing::new(Vec::new()));
+        }
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        let generation = page_store.generation_at(&mut self.backend, entry.offset)?;
+        let blob = blob::BlobRef {
+            offset: entry.offset,
+            length: entry.length,
+        };
+        let mut reader = blob::read_blob(&mut self.backend, &page_store, generation, blob);
+        let mut content = Zeroizing::new(Vec::new());
+        reader.read_to_end(&mut content)?;
+        Ok(content)
+    }
+
+    pub fn exists(&mut self, name: &str) -> Result<bool> {
+        Ok(self.entry(name)?.is_some())
+    }
+
     pub fn insert(
         &mut self,
         name: &str,
@@ -129,51 +152,150 @@ impl<B: StorageBackend> Storage<B> {
     ) -> Result<()> {
         let modified_at = u32::try_from(since_epoch.as_secs() / 60)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
-        if self.exists(name)? {
-            self.remove(name)?;
-        }
-        let content: Password = std::io::read_to_string(reader)?.into();
-        println!("[insert] {} {:?} {:?}", name, content.as_str(), modified_at);
-        Ok(())
-    }
-    pub fn min(&self) -> Result<(&PassName, Duration)> {
-        self.search("")?
-            .min_by_key(|(_, d)| *d)
-            .ok_or(Error::new(ErrorKind::NotFound, "Storage is empty"))
-    }
-    pub fn search<'a>(
-        &'a self,
-        _query: &'a str,
-    ) -> Result<impl Iterator<Item = (&'a PassName, Duration)>> {
-        Ok(std::iter::empty())
-    }
-    pub fn read(&self, name: &str) -> Result<impl Read + use<B>> {
-        if !self.exists(name)? {
-            return Err(Error::new(ErrorKind::NotFound, "Not found"));
+        let mut content = Zeroizing::new(Vec::new());
+        reader.read_to_end(&mut content)?;
+        let existing = self.entry(name)?;
+        if let Some(entry) = &existing
+            && entry.name.as_str() == name
+            && entry.modified_at == modified_at
+            && self.read_entry(entry)?.as_slice() == content.as_slice()
+        {
+            return Ok(());
         }
 
-        println!("[read] {}", name);
-        Ok("a\nb\nc".as_bytes())
+        let old_generation = self.generation();
+        let generation = old_generation
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let root = self.root();
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        let blob = blob::write_blob(&mut self.backend, &mut page_store, generation, &content)?;
+        self.backend.sync()?;
+        let new_root = tree::upsert_at(
+            &mut self.backend,
+            &mut page_store,
+            root,
+            old_generation,
+            generation,
+            tree::TreeEntry {
+                name: PassName::new(name),
+                modified_at,
+                offset: blob.offset,
+                length: blob.length,
+            },
+        )?;
+        self.backend.sync()?;
+        self.commit_root(new_root)
     }
+
+    pub fn min(&mut self) -> Result<(PassName, Duration)> {
+        let root = self.root();
+        let generation = self.generation();
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        tree::min(&mut self.backend, &page_store, root, generation)?
+            .map(|entry| {
+                (
+                    entry.name,
+                    Duration::from_secs(u64::from(entry.modified_at) * 60),
+                )
+            })
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Storage is empty"))
+    }
+
+    pub fn search(&mut self, query: &str) -> Result<Vec<(PassName, Duration)>> {
+        let root = self.root();
+        let generation = self.generation();
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        Ok(
+            tree::scan_prefix(&mut self.backend, &page_store, root, generation, query)?
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.name,
+                        Duration::from_secs(u64::from(entry.modified_at) * 60),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub fn read(&mut self, name: &str) -> Result<Cursor<Zeroizing<Vec<u8>>>> {
+        let entry = self
+            .entry(name)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
+        Ok(Cursor::new(self.read_entry(&entry)?))
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<()> {
-        if !self.exists(name)? {
+        if self.entry(name)?.is_none() {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
-        println!("[remove] {}", name);
-        Ok(())
+        let old_generation = self.generation();
+        let generation = old_generation
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let root = self.root();
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        let new_root = tree::remove_at(
+            &mut self.backend,
+            &mut page_store,
+            root,
+            old_generation,
+            generation,
+            name,
+        )?;
+        self.backend.sync()?;
+        self.commit_root(new_root)
     }
-    pub fn modified_at(&self, name: &str) -> Result<Duration> {
-        if !self.exists(name)? {
-            return Err(Error::new(ErrorKind::NotFound, "Not found"));
-        }
-        Ok(Duration::ZERO)
+
+    pub fn modified_at(&mut self, name: &str) -> Result<Duration> {
+        self.entry(name)?
+            .map(|entry| Duration::from_secs(u64::from(entry.modified_at) * 60))
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))
     }
+
     pub fn rename(&mut self, old: &str, new: &str) -> Result<()> {
-        let modified_at = self.modified_at(old)?;
-        let mut content = self.read(old)?;
-        self.insert(new, &mut content, modified_at)?;
-        self.remove(old)?;
-        Ok(())
+        let entry = self
+            .entry(old)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
+        let new_name = PassName::new(new);
+        if entry.name.as_str() == new {
+            return Ok(());
+        }
+        let old_generation = self.generation();
+        let generation = old_generation
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        let mut root = self.root();
+        if entry.name.normalized() != new_name.normalized() {
+            root = tree::remove_at(
+                &mut self.backend,
+                &mut page_store,
+                root,
+                old_generation,
+                generation,
+                old,
+            )?;
+        }
+        let tree_generation = if entry.name.normalized() != new_name.normalized() {
+            generation
+        } else {
+            old_generation
+        };
+        root = tree::upsert_at(
+            &mut self.backend,
+            &mut page_store,
+            root,
+            tree_generation,
+            generation,
+            tree::TreeEntry {
+                name: new_name,
+                ..entry
+            },
+        )?;
+        self.backend.sync()?;
+        self.commit_root(root)
     }
 }
 
@@ -200,6 +322,10 @@ mod tests {
 
     fn into_bytes(storage: Storage<TestIo>) -> Vec<u8> {
         storage.into_inner().into_inner()
+    }
+
+    fn into_bytes_ref(storage: &Storage<TestIo>) -> Vec<u8> {
+        storage.backend.get_ref().clone()
     }
 
     fn corrupt_slot(mut bytes: Vec<u8>, slot: CommitSlot) -> Vec<u8> {
@@ -262,5 +388,128 @@ mod tests {
         let bytes = storage.into_inner().into_inner();
         assert_eq!(&bytes[..PSWD_MAGIC.len()], &PSWD_MAGIC);
         assert!(bytes.len() as u64 >= COMMIT_B_OFFSET + COMMIT_LEN as u64);
+    }
+
+    fn read_to_string(mut reader: impl Read) -> String {
+        let mut out = String::new();
+        reader.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn open_empty_vault_is_empty() {
+        let mut storage = reopen(new_vault());
+        assert_eq!(storage.root(), 0);
+        assert_eq!(storage.generation(), 0);
+        assert!(storage.search("").unwrap().is_empty());
+        assert_eq!(storage.min().unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn storage_insert_read_exists_round_trip() {
+        let mut storage = new_vault();
+        assert!(!storage.exists("alpha").unwrap());
+        storage
+            .insert("alpha", &mut "secret".as_bytes(), Duration::from_secs(120))
+            .unwrap();
+        assert!(storage.exists("alpha").unwrap());
+        assert_eq!(read_to_string(storage.read("alpha").unwrap()), "secret");
+        assert_eq!(
+            storage.modified_at("alpha").unwrap(),
+            Duration::from_secs(120)
+        );
+
+        let storage = reopen(storage);
+        let mut storage = storage;
+        assert_eq!(read_to_string(storage.read("alpha").unwrap()), "secret");
+        assert_eq!(storage.generation(), 1);
+    }
+
+    #[test]
+    fn storage_remove_and_not_found() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut "secret".as_bytes(), Duration::ZERO)
+            .unwrap();
+        storage.remove("alpha").unwrap();
+        assert!(!storage.exists("alpha").unwrap());
+        let err = storage.remove("alpha").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let err = storage.read("alpha").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn storage_search_min_and_order() {
+        let mut storage = new_vault();
+        storage
+            .insert("Beta", &mut b"b".as_slice(), Duration::from_secs(120))
+            .unwrap();
+        storage
+            .insert("alpha", &mut b"a".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        storage
+            .insert("betamax", &mut b"bx".as_slice(), Duration::from_secs(180))
+            .unwrap();
+        let names: Vec<_> = storage
+            .search("be")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["Beta", "betamax"]);
+        let (name, at) = storage.min().unwrap();
+        assert_eq!(name.as_str(), "alpha");
+        assert_eq!(at, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn storage_rename_replace_and_noop_generation() {
+        let mut storage = new_vault();
+        storage
+            .insert("Alpha", &mut b"one".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        let generation_before = storage.generation();
+        let root_before = storage.root();
+        let bytes_before = into_bytes_ref(&storage);
+        storage
+            .insert("Alpha", &mut b"one".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(storage.root(), root_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+
+        storage
+            .insert("Alpha", &mut b"two".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert_eq!(read_to_string(storage.read("Alpha").unwrap()), "two");
+
+        let generation_before = storage.generation();
+        storage.rename("Alpha", "Beta").unwrap();
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert!(!storage.exists("Alpha").unwrap());
+        assert_eq!(read_to_string(storage.read("Beta").unwrap()), "two");
+
+        let generation_before = storage.generation();
+        storage.rename("Beta", "beta").unwrap();
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert_eq!(read_to_string(storage.read("beta").unwrap()), "two");
+
+        let generation_before = storage.generation();
+        let root_before = storage.root();
+        let bytes_before = into_bytes_ref(&storage);
+        storage.rename("beta", "beta").unwrap();
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(storage.root(), root_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+
+        let names: Vec<_> = storage
+            .search("")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["beta"]);
     }
 }

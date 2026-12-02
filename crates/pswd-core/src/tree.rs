@@ -152,7 +152,18 @@ pub(crate) fn upsert<B: StorageBackend>(
     generation: u64,
     entry: TreeEntry,
 ) -> Result<u64> {
-    let mut entries = scan_prefix(backend, page_store, root, generation, "")?;
+    upsert_at(backend, page_store, root, generation, generation, entry)
+}
+
+pub(crate) fn upsert_at<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    root: u64,
+    read_generation: u64,
+    write_generation: u64,
+    entry: TreeEntry,
+) -> Result<u64> {
+    let mut entries = scan_prefix(backend, page_store, root, read_generation, "")?;
     match entries.binary_search_by(|current| current.name.normalized().cmp(entry.name.normalized()))
     {
         Ok(index) => {
@@ -168,7 +179,7 @@ pub(crate) fn upsert<B: StorageBackend>(
         }
         Err(index) => entries.insert(index, entry),
     }
-    build_tree(backend, page_store, generation, entries)
+    build_tree(backend, page_store, write_generation, entries)
 }
 
 pub(crate) fn remove<B: StorageBackend>(
@@ -178,13 +189,24 @@ pub(crate) fn remove<B: StorageBackend>(
     generation: u64,
     name: &str,
 ) -> Result<u64> {
-    let mut entries = scan_prefix(backend, page_store, root, generation, "")?;
+    remove_at(backend, page_store, root, generation, generation, name)
+}
+
+pub(crate) fn remove_at<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    root: u64,
+    read_generation: u64,
+    write_generation: u64,
+    name: &str,
+) -> Result<u64> {
+    let mut entries = scan_prefix(backend, page_store, root, read_generation, "")?;
     let key = name.to_lowercase();
     let Ok(index) = entries.binary_search_by(|entry| entry.name.normalized().cmp(&key)) else {
         return Ok(root);
     };
     entries.remove(index);
-    build_tree(backend, page_store, generation, entries)
+    build_tree(backend, page_store, write_generation, entries)
 }
 
 #[derive(Clone)]

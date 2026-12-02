@@ -12,7 +12,7 @@ use std::{
 
 use args::PswdArgs;
 use clap::Parser;
-use pswd_core::Password;
+use pswd_core::{PassName, Password};
 use utils::open;
 
 fn main() {
@@ -28,12 +28,13 @@ fn run() -> Result<()> {
     match args.command {
         Init { storage, master } => init::init(&storage.unwrap_or(args.path), master),
         List { target } => {
-            let storage = open(&args.path)?;
+            let mut storage = open(&args.path)?;
             let target = target.unwrap_or_default();
             let names = storage.search(&target)?;
-            let count = names
-                .inspect(|(name, ..)| println!("{}", name.as_str()))
-                .count();
+            let count = names.len();
+            for (name, _) in &names {
+                println!("{}", name.as_str());
+            }
             if count > 0 {
                 return Ok(());
             }
@@ -45,7 +46,10 @@ fn run() -> Result<()> {
         }
         Move { old, new, force } => {
             let mut storage = open(&args.path)?;
-            if !force && storage.exists(&new)? {
+            if !force
+                && PassName::new(new.as_str()) != PassName::new(old.as_str())
+                && storage.exists(&new)?
+            {
                 return Err(Error::new(
                     ErrorKind::AlreadyExists,
                     format!("{} already exists", new),
@@ -64,7 +68,7 @@ fn run() -> Result<()> {
             })
         }
         Show { name, clip } => {
-            let storage = open(&args.path)?;
+            let mut storage = open(&args.path)?;
             let reader = storage.read(&name)?;
 
             if let Some(line) = clip {

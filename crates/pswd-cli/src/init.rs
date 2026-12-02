@@ -41,20 +41,24 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
             .read(true)
             .write(true)
             .open(storage_path.as_ref())?;
-        let old = Storage::open(old_file, &old_master)?;
+        let mut old = Storage::open(old_file, &old_master)?;
         let msg = format!("New password for {}: ", colors::path(storage_path));
         let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
 
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
         let mut new = Storage::init(File::create_new(&tmp)?, &new_master)?;
-        if let Err(e) = old.search("")?.try_for_each(|(name, modified_at)| {
-            let name = name.as_str();
-            let mut content = old.read(name)?;
-            new.insert(name, &mut content, modified_at)?;
-            println!("{} reencrypted", colors::password(name));
-            Ok(())
-        }) {
+        if let Err(e) = old
+            .search("")?
+            .into_iter()
+            .try_for_each(|(name, modified_at)| {
+                let name = name.as_str();
+                let mut content = old.read(name)?;
+                new.insert(name, &mut content, modified_at)?;
+                println!("{} reencrypted", colors::password(name));
+                Ok(())
+            })
+        {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
