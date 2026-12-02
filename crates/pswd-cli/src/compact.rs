@@ -1,0 +1,147 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Result,
+    path::PathBuf,
+};
+
+use pswd_core::{Password, Storage};
+
+use crate::{
+    colors,
+    utils::{StoragePath, prompt_password},
+};
+
+/// Repacks `storage_path` into a fresh container without the append-only
+/// garbage and atomically replaces the old file via a `.new` tmp file.
+/// The master password stays the same.
+pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()> {
+    let path = storage_path.as_ref();
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut old = Storage::open(file, master)?;
+
+    let mut tmp: PathBuf = path.to_owned();
+    tmp.as_mut_os_string().push(".new");
+    let new_file = File::create_new(&tmp)?;
+    let result = (|| {
+        let mut new = Storage::init(new_file, master)?;
+        pswd_core::copy_all(&mut old, &mut new)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(old);
+    if let Err(e) = fs::rename(&tmp, storage_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    println!("Compacted {}", colors::path(storage_path));
+    Ok(())
+}
+
+pub fn compact(storage_path: &StoragePath) -> Result<()> {
+    let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
+    compact_with(storage_path, &master)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pswd_core::Storage;
+    use std::io::{ErrorKind, Read};
+
+    const MASTER: &str = "master";
+
+    fn master_password() -> Password {
+        Password::from(MASTER.to_string())
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pswd-compact-test-{}-{}", std::process::id(), name))
+    }
+
+    fn tmp_path(path: &PathBuf) -> PathBuf {
+        let mut tmp = path.clone();
+        tmp.as_mut_os_string().push(".new");
+        tmp
+    }
+
+    fn clean(path: &PathBuf) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(tmp_path(path));
+    }
+
+    fn insert_garbage(path: &PathBuf, master: &str) {
+        let mut storage = Storage::init(File::create_new(path).unwrap(), master).unwrap();
+        for i in 0..8 {
+            let content = vec![i as u8; 128];
+            storage
+                .insert(
+                    "alpha",
+                    &mut content.as_slice(),
+                    std::time::Duration::from_secs(60 * (i + 1)),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_preserves_entry_and_removes_tmp() {
+        let path = temp_path("vault.pswd");
+        let tmp = tmp_path(&path);
+        clean(&path);
+        let master = master_password();
+
+        insert_garbage(&path, MASTER);
+        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+
+        assert!(!tmp.exists());
+        let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
+        let names: Vec<_> = storage
+            .search("")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["alpha"]);
+        let mut reader = storage.read("alpha").unwrap();
+        let mut content = String::new();
+        reader.read_to_string(&mut content).unwrap();
+        assert_eq!(content.as_bytes(), vec![7u8; 128]);
+        drop(storage);
+        clean(&path);
+    }
+
+    #[test]
+    fn compact_shrinks_after_mutations() {
+        let path = temp_path("grow.pswd");
+        clean(&path);
+        let master = master_password();
+
+        insert_garbage(&path, MASTER);
+        let before = fs::metadata(&path).unwrap().len();
+        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+        let after = fs::metadata(&path).unwrap().len();
+
+        assert!(
+            after < before,
+            "compacted file should be smaller: {after} < {before}"
+        );
+        assert!(!tmp_path(&path).exists());
+        clean(&path);
+    }
+
+    #[test]
+    fn compact_nonexistent_path_errors_no_tmp() {
+        let path = temp_path("missing.pswd");
+        clean(&path);
+        let tmp = tmp_path(&path);
+
+        let storage_path = path.to_string_lossy().parse().unwrap();
+        let err = compact_with(&storage_path, &master_password()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!tmp.exists());
+        clean(&path);
+    }
+}

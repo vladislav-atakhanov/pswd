@@ -299,6 +299,21 @@ impl<B: StorageBackend> Storage<B> {
     }
 }
 
+/// Copies every entry from `src` into `dst`, preserving names and
+/// modification times. Append-only garbage accumulated in `src` is not
+/// copied, so `dst` ends up compacted. A fresh container should be passed
+/// as `dst` (for example one made with [`Storage::init`]).
+pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
+    src: &mut Storage<B1>,
+    dst: &mut Storage<B2>,
+) -> Result<()> {
+    for (name, modified_at) in src.search("")? {
+        let mut content = src.read(name.as_str())?;
+        dst.insert(name.as_str(), &mut content, modified_at)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod fault_tests;
 #[cfg(test)]
@@ -513,5 +528,76 @@ mod tests {
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["beta"]);
+    }
+
+    #[test]
+    fn copy_all_from_empty_storage_leaves_dst_empty() {
+        let mut src = new_vault();
+        assert!(src.search("").unwrap().is_empty());
+        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        copy_all(&mut src, &mut dst).unwrap();
+        assert!(dst.search("").unwrap().is_empty());
+        assert_eq!(dst.generation(), 0);
+        assert_eq!(dst.root(), 0);
+    }
+
+    #[test]
+    fn copy_all_round_trip_preserves_entries_and_resets_generation() {
+        let mut src = new_vault();
+        src.insert("alpha", &mut b"one".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        src.insert("beta", &mut b"two".as_slice(), Duration::from_secs(120))
+            .unwrap();
+        src.insert("gamma", &mut b"three".as_slice(), Duration::from_secs(180))
+            .unwrap();
+
+        let expected: Vec<_> = src.search("").unwrap();
+        let contents: Vec<_> = expected
+            .iter()
+            .map(|(name, _)| read_to_string(src.read(name.as_str()).unwrap()))
+            .collect();
+
+        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        copy_all(&mut src, &mut dst).unwrap();
+
+        let got: Vec<_> = dst.search("").unwrap();
+        assert_eq!(
+            got.iter()
+                .map(|(n, a)| (n.as_str(), *a))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(n, a)| (n.as_str(), *a))
+                .collect::<Vec<_>>()
+        );
+        for ((name, _), content) in got.iter().zip(contents.iter()) {
+            assert_eq!(read_to_string(dst.read(name.as_str()).unwrap()), *content);
+        }
+        // Fresh container: generation starts at zero and only counts the
+        // copied inserts; the old append-only growth is discarded.
+        assert_eq!(dst.generation(), expected.len() as u64);
+        assert_ne!(dst.root(), 0);
+        assert!(into_bytes_ref(&dst).len() <= into_bytes_ref(&src).len());
+    }
+
+    #[test]
+    fn copy_all_compacts_away_redundant_versions() {
+        let mut src = new_vault();
+        for i in 0..10 {
+            let content = format!("v{i}");
+            src.insert("alpha", &mut content.as_bytes(), Duration::ZERO)
+                .unwrap();
+        }
+        let before = into_bytes_ref(&src).len();
+
+        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        copy_all(&mut src, &mut dst).unwrap();
+
+        let after = into_bytes_ref(&dst).len();
+        assert!(
+            after < before,
+            "compacted copy should be smaller: {after} < {before}"
+        );
+        assert_eq!(dst.search("").unwrap().len(), 1);
     }
 }

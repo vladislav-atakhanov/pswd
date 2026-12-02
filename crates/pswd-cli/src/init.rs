@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use pswd_core::{Password, Storage};
+use pswd_core::{Password, Storage, copy_all};
 
 use crate::{
     colors,
@@ -48,17 +48,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
         let mut new = Storage::init(File::create_new(&tmp)?, &new_master)?;
-        if let Err(e) = old
-            .search("")?
-            .into_iter()
-            .try_for_each(|(name, modified_at)| {
-                let name = name.as_str();
-                let mut content = old.read(name)?;
-                new.insert(name, &mut content, modified_at)?;
-                println!("{} reencrypted", colors::password(name));
-                Ok(())
-            })
-        {
+        if let Err(e) = copy_all(&mut old, &mut new) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }

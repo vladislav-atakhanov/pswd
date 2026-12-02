@@ -94,9 +94,12 @@ pub(crate) enum Commands {
 
     /// List passwords.
     #[command(name = "ls")]
-    List {
-        target: Option<String>,
-    },
+    List { target: Option<String> },
+
+    /// Repack the storage file: copy all entries into a fresh container and
+    /// atomically replace the old file (compaction for append-only v1).
+    #[command(name = "compact", alias = "gc")]
+    Compact { storage: Option<StoragePath> },
 
     #[command(hide = true)]
     ClearClipboard {

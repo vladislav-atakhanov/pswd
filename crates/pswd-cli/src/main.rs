@@ -1,6 +1,7 @@
 mod args;
 mod clipboard;
 mod colors;
+mod compact;
 mod generate;
 mod init;
 mod utils;
@@ -27,6 +28,7 @@ fn run() -> Result<()> {
     use args::Commands::*;
     match args.command {
         Init { storage, master } => init::init(&storage.unwrap_or(args.path), master),
+        Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
         List { target } => {
             let mut storage = open(&args.path)?;
             let target = target.unwrap_or_default();
