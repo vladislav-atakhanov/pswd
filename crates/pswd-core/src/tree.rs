@@ -92,6 +92,7 @@ impl LeafNode {
 impl InternalNode {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         if self.separators.len() > u16::MAX as usize
+            || self.children.is_empty()
             || self.children.len() != self.separators.len() + 1
             || self.children.iter().any(|&child| !valid_page_offset(child))
         {
@@ -141,6 +142,158 @@ impl InternalNode {
             separators,
             children,
         })
+    }
+}
+
+pub(crate) fn upsert<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    root: u64,
+    generation: u64,
+    entry: TreeEntry,
+) -> Result<u64> {
+    let mut entries = scan_prefix(backend, page_store, root, generation, "")?;
+    match entries.binary_search_by(|current| current.name.normalized().cmp(entry.name.normalized()))
+    {
+        Ok(index) => {
+            let current = &entries[index];
+            if current.name.as_str() == entry.name.as_str()
+                && current.modified_at == entry.modified_at
+                && current.offset == entry.offset
+                && current.length == entry.length
+            {
+                return Ok(root);
+            }
+            entries[index] = entry;
+        }
+        Err(index) => entries.insert(index, entry),
+    }
+    build_tree(backend, page_store, generation, entries)
+}
+
+pub(crate) fn remove<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    root: u64,
+    generation: u64,
+    name: &str,
+) -> Result<u64> {
+    let mut entries = scan_prefix(backend, page_store, root, generation, "")?;
+    let key = name.to_lowercase();
+    let Ok(index) = entries.binary_search_by(|entry| entry.name.normalized().cmp(&key)) else {
+        return Ok(root);
+    };
+    entries.remove(index);
+    build_tree(backend, page_store, generation, entries)
+}
+
+#[derive(Clone)]
+struct ChildRef {
+    offset: u64,
+    minimum: String,
+}
+
+fn build_tree<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    entries: Vec<TreeEntry>,
+) -> Result<u64> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut chunks: Vec<Vec<TreeEntry>> = Vec::new();
+    let mut chunk = Vec::new();
+    for entry in entries {
+        chunk.push(entry);
+        if (LeafNode {
+            next_leaf: 0,
+            entries: chunk.clone(),
+        })
+        .encode()
+        .is_err()
+        {
+            let last = chunk.pop().unwrap();
+            if chunk.is_empty() {
+                return Err(invalid_input());
+            }
+            chunks.push(std::mem::take(&mut chunk));
+            chunk.push(last);
+            LeafNode {
+                next_leaf: 0,
+                entries: chunk.clone(),
+            }
+            .encode()?;
+        }
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+
+    let mut level = Vec::with_capacity(chunks.len());
+    let mut offsets = Vec::with_capacity(chunks.len());
+    let mut next_offset = page_store.next_offset();
+    for _ in &chunks {
+        offsets.push(next_offset);
+        next_offset = next_offset
+            .checked_add(PAGE_SIZE as u64)
+            .ok_or_else(invalid_input)?;
+    }
+    for (index, entries) in chunks.into_iter().enumerate() {
+        let next_leaf = offsets.get(index + 1).copied().unwrap_or(0);
+        let node = LeafNode { next_leaf, entries };
+        let offset =
+            page_store.alloc_write(backend, PageKind::TreeLeaf, generation, 0, &node.encode()?)?;
+        level.push(ChildRef {
+            offset,
+            minimum: node.entries[0].name.normalized().to_owned(),
+        });
+    }
+
+    while level.len() > 1 {
+        let mut groups: Vec<Vec<ChildRef>> = Vec::new();
+        let mut group = Vec::new();
+        for child in level {
+            group.push(child);
+            if internal_for(&group).encode().is_err() {
+                let last = group.pop().unwrap();
+                if group.is_empty() {
+                    return Err(invalid_input());
+                }
+                groups.push(std::mem::take(&mut group));
+                group.push(last);
+                internal_for(&group).encode()?;
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        let mut next_level = Vec::with_capacity(groups.len());
+        for group in groups {
+            let minimum = group[0].minimum.clone();
+            let node = internal_for(&group);
+            let offset = page_store.alloc_write(
+                backend,
+                PageKind::TreeInternal,
+                generation,
+                0,
+                &node.encode()?,
+            )?;
+            next_level.push(ChildRef { offset, minimum });
+        }
+        level = next_level;
+    }
+    Ok(level[0].offset)
+}
+
+fn internal_for(children: &[ChildRef]) -> InternalNode {
+    InternalNode {
+        separators: children
+            .iter()
+            .skip(1)
+            .map(|child| child.minimum.clone())
+            .collect(),
+        children: children.iter().map(|child| child.offset).collect(),
     }
 }
 
@@ -519,6 +672,206 @@ mod tests {
                 .as_str(),
             "Zulu"
         );
+    }
+
+    #[test]
+    fn mutations_replace_case_insensitively_and_preserve_noops() {
+        let (mut backend, mut store) = store();
+        let root = upsert(&mut backend, &mut store, 0, GENERATION, entry("Alpha", 4)).unwrap();
+        assert_ne!(root, 0);
+        assert_eq!(
+            lookup(&mut backend, &store, root, GENERATION, "alpha")
+                .unwrap()
+                .unwrap()
+                .name
+                .as_str(),
+            "Alpha"
+        );
+
+        let before = store.next_offset();
+        assert_eq!(
+            upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry("Alpha", 4)
+            )
+            .unwrap(),
+            root
+        );
+        assert_eq!(store.next_offset(), before);
+        assert_eq!(
+            remove(&mut backend, &mut store, root, GENERATION, "missing").unwrap(),
+            root
+        );
+        assert_eq!(store.next_offset(), before);
+
+        let replaced = upsert(
+            &mut backend,
+            &mut store,
+            root,
+            GENERATION,
+            entry("aLPHa", 9),
+        )
+        .unwrap();
+        let current = lookup(&mut backend, &store, replaced, GENERATION, "ALPHA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.name.as_str(), "aLPHa");
+        assert_eq!(current.modified_at, 9);
+        let empty = remove(&mut backend, &mut store, replaced, GENERATION, "alpha").unwrap();
+        assert_eq!(empty, 0);
+        assert!(
+            lookup(&mut backend, &store, empty, GENERATION, "alpha")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mutations_split_rebalance_and_shrink_with_correct_leaf_links() {
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        // Long keys keep internal fanout small, exercising multiple internal levels too.
+        for index in 0..36 {
+            let key = format!("{:03}-{}", index, "x".repeat(700));
+            root = upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&key, index),
+            )
+            .unwrap();
+        }
+        let entries = scan_prefix(&mut backend, &store, root, GENERATION, "").unwrap();
+        assert_eq!(entries.len(), 36);
+        assert!(root != 0);
+        let mut leaf = descend(&mut backend, &store, root, GENERATION, "")
+            .unwrap()
+            .unwrap();
+        let mut traversed = Vec::new();
+        loop {
+            traversed.extend(
+                leaf.1
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.normalized().to_owned()),
+            );
+            if leaf.1.next_leaf == 0 {
+                break;
+            }
+            leaf = read_leaf(&mut backend, &store, leaf.1.next_leaf, GENERATION).unwrap();
+        }
+        assert_eq!(
+            traversed,
+            entries
+                .iter()
+                .map(|entry| entry.name.normalized().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        for index in 0..35 {
+            let key = format!("{:03}-{}", index, "x".repeat(700));
+            root = remove(&mut backend, &mut store, root, GENERATION, &key).unwrap();
+        }
+        assert_eq!(
+            scan_prefix(&mut backend, &store, root, GENERATION, "")
+                .unwrap()
+                .len(),
+            1
+        );
+        root = remove(
+            &mut backend,
+            &mut store,
+            root,
+            GENERATION,
+            &format!("035-{}", "x".repeat(700)),
+        )
+        .unwrap();
+        assert_eq!(root, 0);
+        assert_eq!(
+            min(&mut backend, &store, root, GENERATION)
+                .unwrap()
+                .is_none(),
+            true
+        );
+    }
+
+    #[test]
+    fn deterministic_mutations_match_map() {
+        use std::collections::BTreeMap;
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        let mut expected = BTreeMap::<String, (String, u32, u64, u64)>::new();
+        let mut state = 0x1234_5678u32;
+        for step in 0..120u32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = state % 30;
+            let key = format!("Key-{id:02}");
+            if state & 3 == 0 {
+                let before = root;
+                let before_offset = store.next_offset();
+                root = remove(
+                    &mut backend,
+                    &mut store,
+                    root,
+                    GENERATION,
+                    &format!("KEY-{id:02}"),
+                )
+                .unwrap();
+                assert_eq!(
+                    expected.remove(&format!("key-{id:02}")).is_some(),
+                    before != root
+                );
+                if before == root {
+                    assert_eq!(store.next_offset(), before_offset);
+                }
+            } else {
+                let value = entry(&key, step);
+                let key_norm = key.to_lowercase();
+                let same = expected.get(&key_norm).is_some_and(|old| {
+                    old == &(key.clone(), step, crate::DATA_START, key.len() as u64)
+                });
+                let before_offset = store.next_offset();
+                let old_root = root;
+                root = upsert(&mut backend, &mut store, root, GENERATION, value).unwrap();
+                expected.insert(
+                    key_norm,
+                    (key.clone(), step, crate::DATA_START, key.len() as u64),
+                );
+                if same {
+                    assert_eq!(root, old_root);
+                    assert_eq!(store.next_offset(), before_offset);
+                }
+            }
+            let entries = scan_prefix(&mut backend, &store, root, GENERATION, "").unwrap();
+            assert_eq!(entries.len(), expected.len());
+            for (normalized, (original, modified_at, offset, length)) in &expected {
+                let actual = lookup(&mut backend, &store, root, GENERATION, normalized)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actual.name.as_str(), original);
+                assert_eq!(
+                    (actual.modified_at, actual.offset, actual.length),
+                    (*modified_at, *offset, *length)
+                );
+            }
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.name.normalized())
+                    .collect::<Vec<_>>(),
+                expected.keys().map(String::as_str).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                min(&mut backend, &store, root, GENERATION)
+                    .unwrap()
+                    .map(|entry| entry.modified_at),
+                expected.values().map(|entry| entry.1).min()
+            );
+        }
     }
 
     #[test]
