@@ -300,6 +300,8 @@ impl<B: StorageBackend> Storage<B> {
 }
 
 #[cfg(test)]
+mod fault_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
