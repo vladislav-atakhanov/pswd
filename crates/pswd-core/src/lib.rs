@@ -6,11 +6,13 @@ use std::{
 mod backend;
 mod commit;
 mod header;
+mod page;
 mod pass_name;
 
 use crate::{commit::CommitRecord, header::Header};
 pub use backend::{MemBackend, StorageBackend};
 pub use commit::CommitSlot;
+pub use page::{DATA_START, MAX_PLAINTEXT, PAGE_SIZE, PageKind, PageStore};
 pub use pass_name::PassName;
 
 use zeroize::Zeroizing;
@@ -99,6 +101,11 @@ impl<B: StorageBackend> Storage<B> {
 
     pub fn generation(&self) -> u64 {
         self.active_commit.generation()
+    }
+
+    pub fn page_store(&mut self) -> Result<(&mut B, PageStore)> {
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        Ok((&mut self.backend, page_store))
     }
 
     pub fn into_inner(self) -> B {
