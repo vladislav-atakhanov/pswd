@@ -1,4 +1,5 @@
 use std::{
+    fs::{File, OpenOptions},
     io::{self},
     path::{Path, PathBuf},
 };
@@ -7,9 +8,13 @@ use pswd_core::{Password, Storage};
 
 use crate::colors;
 
-pub fn open(path: &StoragePath) -> io::Result<Storage> {
+pub fn open(path: &StoragePath) -> io::Result<Storage<File>> {
     let master = prompt_password(format!("Password for {}: ", colors::path(path)))?;
-    Storage::open(path.as_ref(), &master)
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.as_ref())?;
+    Storage::open(file, &master)
 }
 
 pub fn prompt_password(message: impl ToString) -> io::Result<Password> {

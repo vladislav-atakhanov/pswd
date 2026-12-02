@@ -1,4 +1,5 @@
 use std::{
+    fs::{File, OpenOptions},
     io::{Error, Result},
     path::PathBuf,
 };
@@ -36,13 +37,17 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;
-        let old = Storage::open(storage_path.as_ref(), &old_master)?;
+        let old_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(storage_path.as_ref())?;
+        let old = Storage::open(old_file, &old_master)?;
         let msg = format!("New password for {}: ", colors::path(storage_path));
         let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
 
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
-        let mut new = Storage::new(&tmp, &new_master)?;
+        let mut new = Storage::init(File::create_new(&tmp)?, &new_master)?;
         if let Err(e) = old.search("")?.try_for_each(|(name, modified_at)| {
             let name = name.as_str();
             let mut content = old.read(name)?;
@@ -63,7 +68,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
             colors::path(storage_path)
         );
         let master = get_master_password(new_master, &msg, "Repeat password: ")?;
-        let _storage = Storage::new(storage_path.as_ref(), &master)?;
+        let _storage = Storage::init(File::create_new(storage_path.as_ref())?, &master)?;
         println!("New storage initialized at {}", colors::path(storage_path))
     };
     Ok(())

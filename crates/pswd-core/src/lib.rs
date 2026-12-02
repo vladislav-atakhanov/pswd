@@ -1,58 +1,65 @@
 use std::{
-    fs::{File, OpenOptions},
-    io::{Error, ErrorKind, Read, Result, Seek, SeekFrom},
-    path::Path,
+    io::{Error, ErrorKind, Read, Result, SeekFrom},
     time::Duration,
 };
 
 mod commit;
 mod header;
 mod pass_name;
+mod backend;
 
 use crate::{
     commit::{COMMIT_A_OFFSET, COMMIT_B_OFFSET, CommitRecord},
     header::Header,
 };
 pub use pass_name::PassName;
+pub use backend::{MemBackend, StorageBackend};
 
 use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;
 
-pub struct Storage {
-    file: File,
+pub struct Storage<B: StorageBackend> {
+    backend: B,
     header: Header,
     active_commit: CommitRecord,
     active_slot: u8,
 }
 
-impl Storage {
-    pub fn new(path: &Path, master_password: &str) -> Result<Self> {
-        let mut file = File::create_new(path)?;
+impl<B: StorageBackend> Storage<B> {
+    /// Initializes a new container on `backend`.
+    ///
+    /// The container format is written starting at offset 0. Any existing
+    /// contents are overwritten in the written regions but the backend is not
+    /// truncated, so callers that need a fresh container should provide an
+    /// empty backend (for example a newly created file).
+    pub fn init(mut backend: B, master_password: &str) -> Result<Self> {
+        backend.seek(SeekFrom::Start(0))?;
+
         let header = Header::new()?;
-        header.write_all(&mut file, master_password)?;
+        header.write_all(&mut backend, master_password)?;
 
         let first = CommitRecord::new(0, 0, header.vault_key.as_slice(), 0)?;
         let second = CommitRecord::new(0, 0, header.vault_key.as_slice(), 1)?;
-        first.write_to(&mut file, COMMIT_A_OFFSET)?;
-        second.write_to(&mut file, COMMIT_B_OFFSET)?;
-        file.sync_all()?;
+        first.write_to(&mut backend, COMMIT_A_OFFSET)?;
+        second.write_to(&mut backend, COMMIT_B_OFFSET)?;
+        backend.sync()?;
 
         Ok(Self {
-            file,
+            backend,
             header,
             active_commit: first,
             active_slot: 0,
         })
     }
 
-    pub fn open(path: &Path, master_password: &str) -> Result<Self> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        let header = Header::read_from(&mut file, master_password)?;
+    pub fn open(mut backend: B, master_password: &str) -> Result<Self> {
+        backend.seek(SeekFrom::Start(0))?;
+        let header = Header::read_from(&mut backend, master_password)?;
 
-        file.seek(SeekFrom::Start(COMMIT_A_OFFSET))?;
-        let first = CommitRecord::read_from(&mut file, header.vault_key.as_slice(), 0).ok();
-        file.seek(SeekFrom::Start(COMMIT_B_OFFSET))?;
-        let second = CommitRecord::read_from(&mut file, header.vault_key.as_slice(), 1).ok();
+        backend.seek(SeekFrom::Start(COMMIT_A_OFFSET))?;
+        let first = CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), 0).ok();
+        backend.seek(SeekFrom::Start(COMMIT_B_OFFSET))?;
+        let second = CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), 1).ok();
 
         let (active_slot, active_commit) = [(0u8, first), (1, second)]
             .into_iter()
@@ -61,7 +68,7 @@ impl Storage {
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "No valid commit record"))?;
 
         Ok(Self {
-            file,
+            backend,
             header,
             active_commit,
             active_slot,
@@ -78,8 +85,8 @@ impl Storage {
         let record =
             CommitRecord::new(new_root, generation, self.header.vault_key.as_slice(), slot)?;
 
-        record.write_to(&mut self.file, commit_offset(slot))?;
-        self.file.sync_all()?;
+        record.write_to(&mut self.backend, commit_offset(slot))?;
+        self.backend.sync()?;
 
         self.active_commit = record;
         self.active_slot = slot;
@@ -93,6 +100,10 @@ impl Storage {
     pub fn generation(&self) -> u64 {
         self.active_commit.generation()
     }
+
+    pub fn into_inner(self) -> B {
+        self.backend
+    }
 }
 
 fn commit_offset(slot: u8) -> u64 {
@@ -103,7 +114,7 @@ fn commit_offset(slot: u8) -> u64 {
     }
 }
 
-impl Storage {
+impl<B: StorageBackend> Storage<B> {
     pub fn exists(&self, name: &str) -> Result<bool> {
         println!("[exists] {}", name);
         Ok(true)
@@ -134,7 +145,7 @@ impl Storage {
     ) -> Result<impl Iterator<Item = (&'a PassName, Duration)>> {
         Ok(std::iter::empty())
     }
-    pub fn read(&self, name: &str) -> Result<impl Read + use<>> {
+    pub fn read(&self, name: &str) -> Result<impl Read + use<B>> {
         if !self.exists(name)? {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
@@ -167,98 +178,84 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commit::COMMIT_LEN;
-    use std::{
-        io::Write as _,
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use crate::{commit::COMMIT_LEN, header::PSWD_MAGIC};
+    use std::io::Cursor;
 
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     const PASSWORD: &str = "master";
 
-    struct TempVault(PathBuf);
+    type TestIo = Cursor<Vec<u8>>;
 
-    impl TempVault {
-        fn new() -> Self {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!("pswd-core-{}-{id}.pswd", std::process::id())))
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
+    fn new_vault() -> Storage<TestIo> {
+        Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap()
     }
 
-    impl Drop for TempVault {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+    fn reopen(storage: Storage<TestIo>) -> Storage<TestIo> {
+        Storage::open(Cursor::new(into_bytes(storage)), PASSWORD).unwrap()
     }
 
-    fn corrupt_slot(path: &Path, slot: u8) {
-        let mut file = OpenOptions::new().write(true).open(path).unwrap();
-        file.seek(SeekFrom::Start(commit_offset(slot))).unwrap();
-        file.write_all(&[0u8; COMMIT_LEN]).unwrap();
-        file.sync_all().unwrap();
+    fn into_bytes(storage: Storage<TestIo>) -> Vec<u8> {
+        storage.into_inner().into_inner()
+    }
+
+    fn corrupt_slot(mut bytes: Vec<u8>, slot: u8) -> Vec<u8> {
+        let start = commit_offset(slot) as usize;
+        bytes[start..start + COMMIT_LEN].fill(0);
+        bytes
     }
 
     #[test]
     fn new_starts_with_empty_root() {
-        let vault = TempVault::new();
-        let storage = Storage::new(vault.path(), PASSWORD).unwrap();
+        let storage = new_vault();
         assert_eq!(storage.root(), 0);
         assert_eq!(storage.generation(), 0);
 
-        let len = std::fs::metadata(vault.path()).unwrap().len();
-        assert!(len >= COMMIT_B_OFFSET + COMMIT_LEN as u64);
-
-        let mut header_bytes = [0u8; 128];
-        let mut file = File::open(vault.path()).unwrap();
-        file.read_exact(&mut header_bytes).unwrap();
-        assert!(header_bytes[9..28].iter().all(|&byte| byte == 0));
+        let bytes = storage.into_inner().into_inner();
+        assert!(bytes.len() as u64 >= COMMIT_B_OFFSET + COMMIT_LEN as u64);
+        assert!(bytes[9..28].iter().all(|&byte| byte == 0));
     }
 
     #[test]
     fn commits_survive_reopen() {
-        let vault = TempVault::new();
-        {
-            let mut storage = Storage::new(vault.path(), PASSWORD).unwrap();
-            storage.commit_root(42).unwrap();
-        }
-        {
-            let storage = Storage::open(vault.path(), PASSWORD).unwrap();
-            assert_eq!(storage.root(), 42);
-            assert_eq!(storage.generation(), 1);
-        }
-        {
-            let mut storage = Storage::open(vault.path(), PASSWORD).unwrap();
-            storage.commit_root(43).unwrap();
-        }
-        let storage = Storage::open(vault.path(), PASSWORD).unwrap();
+        let mut storage = new_vault();
+        storage.commit_root(42).unwrap();
+
+        let mut storage = reopen(storage);
+        assert_eq!(storage.root(), 42);
+        assert_eq!(storage.generation(), 1);
+
+        storage.commit_root(43).unwrap();
+
+        let storage = reopen(storage);
         assert_eq!(storage.root(), 43);
         assert_eq!(storage.generation(), 2);
     }
 
     #[test]
     fn corrupt_inactive_slot_is_ignored() {
-        let vault = TempVault::new();
-        Storage::new(vault.path(), PASSWORD).unwrap();
-        corrupt_slot(vault.path(), 1);
+        let bytes = corrupt_slot(into_bytes(new_vault()), 1);
 
-        let storage = Storage::open(vault.path(), PASSWORD).unwrap();
+        let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
         assert_eq!(storage.root(), 0);
         assert_eq!(storage.generation(), 0);
     }
 
     #[test]
     fn both_corrupted_commits_are_rejected() {
-        let vault = TempVault::new();
-        Storage::new(vault.path(), PASSWORD).unwrap();
-        corrupt_slot(vault.path(), 0);
-        corrupt_slot(vault.path(), 1);
+        let bytes = corrupt_slot(into_bytes(new_vault()), 0);
+        let bytes = corrupt_slot(bytes, 1);
 
-        let error = Storage::open(vault.path(), PASSWORD).err().unwrap();
+        let error = Storage::open(Cursor::new(bytes), PASSWORD).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn init_rewrites_non_empty_backend() {
+        let storage = Storage::init(Cursor::new(vec![0xffu8; 64]), PASSWORD).unwrap();
+        assert_eq!(storage.root(), 0);
+        assert_eq!(storage.generation(), 0);
+
+        let bytes = storage.into_inner().into_inner();
+        assert_eq!(&bytes[..PSWD_MAGIC.len()], &PSWD_MAGIC);
+        assert!(bytes.len() as u64 >= COMMIT_B_OFFSET + COMMIT_LEN as u64);
     }
 }
