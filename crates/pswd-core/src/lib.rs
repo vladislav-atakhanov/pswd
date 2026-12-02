@@ -4,6 +4,7 @@ use std::{
 };
 
 mod backend;
+pub mod blob;
 mod commit;
 mod header;
 mod page;
