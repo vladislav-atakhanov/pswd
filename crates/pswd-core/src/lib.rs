@@ -9,6 +9,8 @@ mod commit;
 mod header;
 mod page;
 mod pass_name;
+#[allow(dead_code)]
+mod tree;
 
 use crate::{commit::CommitRecord, header::Header};
 pub use backend::{MemBackend, StorageBackend};

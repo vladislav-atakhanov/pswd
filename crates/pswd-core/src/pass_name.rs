@@ -41,6 +41,10 @@ impl PassName {
         &self.original
     }
 
+    pub(crate) fn normalized(&self) -> &str {
+        &self.normalized
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.original.as_bytes()
     }
