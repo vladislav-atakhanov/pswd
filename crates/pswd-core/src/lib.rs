@@ -3,17 +3,15 @@ use std::{
     time::Duration,
 };
 
+mod backend;
 mod commit;
 mod header;
 mod pass_name;
-mod backend;
 
-use crate::{
-    commit::{COMMIT_A_OFFSET, COMMIT_B_OFFSET, CommitRecord},
-    header::Header,
-};
-pub use pass_name::PassName;
+use crate::{commit::CommitRecord, header::Header};
 pub use backend::{MemBackend, StorageBackend};
+pub use commit::CommitSlot;
+pub use pass_name::PassName;
 
 use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;
@@ -22,7 +20,7 @@ pub struct Storage<B: StorageBackend> {
     backend: B,
     header: Header,
     active_commit: CommitRecord,
-    active_slot: u8,
+    active_slot: CommitSlot,
 }
 
 impl<B: StorageBackend> Storage<B> {
@@ -38,17 +36,17 @@ impl<B: StorageBackend> Storage<B> {
         let header = Header::new()?;
         header.write_all(&mut backend, master_password)?;
 
-        let first = CommitRecord::new(0, 0, header.vault_key.as_slice(), 0)?;
-        let second = CommitRecord::new(0, 0, header.vault_key.as_slice(), 1)?;
-        first.write_to(&mut backend, COMMIT_A_OFFSET)?;
-        second.write_to(&mut backend, COMMIT_B_OFFSET)?;
+        let first = CommitRecord::new(0, 0, header.vault_key.as_slice(), CommitSlot::A)?;
+        let second = CommitRecord::new(0, 0, header.vault_key.as_slice(), CommitSlot::B)?;
+        first.write_to(&mut backend, CommitSlot::A.offset())?;
+        second.write_to(&mut backend, CommitSlot::B.offset())?;
         backend.sync()?;
 
         Ok(Self {
             backend,
             header,
             active_commit: first,
-            active_slot: 0,
+            active_slot: CommitSlot::A,
         })
     }
 
@@ -56,12 +54,14 @@ impl<B: StorageBackend> Storage<B> {
         backend.seek(SeekFrom::Start(0))?;
         let header = Header::read_from(&mut backend, master_password)?;
 
-        backend.seek(SeekFrom::Start(COMMIT_A_OFFSET))?;
-        let first = CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), 0).ok();
-        backend.seek(SeekFrom::Start(COMMIT_B_OFFSET))?;
-        let second = CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), 1).ok();
+        backend.seek(SeekFrom::Start(CommitSlot::A.offset()))?;
+        let first =
+            CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), CommitSlot::A).ok();
+        backend.seek(SeekFrom::Start(CommitSlot::B.offset()))?;
+        let second =
+            CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), CommitSlot::B).ok();
 
-        let (active_slot, active_commit) = [(0u8, first), (1, second)]
+        let (active_slot, active_commit) = [(CommitSlot::A, first), (CommitSlot::B, second)]
             .into_iter()
             .filter_map(|(slot, record)| record.map(|record| (slot, record)))
             .max_by_key(|(_, record)| record.generation())
@@ -81,11 +81,11 @@ impl<B: StorageBackend> Storage<B> {
             .generation()
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
-        let slot = 1 - self.active_slot;
+        let slot = self.active_slot.other();
         let record =
             CommitRecord::new(new_root, generation, self.header.vault_key.as_slice(), slot)?;
 
-        record.write_to(&mut self.backend, commit_offset(slot))?;
+        record.write_to(&mut self.backend, slot.offset())?;
         self.backend.sync()?;
 
         self.active_commit = record;
@@ -103,14 +103,6 @@ impl<B: StorageBackend> Storage<B> {
 
     pub fn into_inner(self) -> B {
         self.backend
-    }
-}
-
-fn commit_offset(slot: u8) -> u64 {
-    if slot == 0 {
-        COMMIT_A_OFFSET
-    } else {
-        COMMIT_B_OFFSET
     }
 }
 
@@ -178,7 +170,10 @@ impl<B: StorageBackend> Storage<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{commit::COMMIT_LEN, header::PSWD_MAGIC};
+    use crate::{
+        commit::{COMMIT_B_OFFSET, COMMIT_LEN},
+        header::PSWD_MAGIC,
+    };
     use std::io::Cursor;
 
     const PASSWORD: &str = "master";
@@ -197,8 +192,8 @@ mod tests {
         storage.into_inner().into_inner()
     }
 
-    fn corrupt_slot(mut bytes: Vec<u8>, slot: u8) -> Vec<u8> {
-        let start = commit_offset(slot) as usize;
+    fn corrupt_slot(mut bytes: Vec<u8>, slot: CommitSlot) -> Vec<u8> {
+        let start = slot.offset() as usize;
         bytes[start..start + COMMIT_LEN].fill(0);
         bytes
     }
@@ -232,7 +227,7 @@ mod tests {
 
     #[test]
     fn corrupt_inactive_slot_is_ignored() {
-        let bytes = corrupt_slot(into_bytes(new_vault()), 1);
+        let bytes = corrupt_slot(into_bytes(new_vault()), CommitSlot::B);
 
         let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
         assert_eq!(storage.root(), 0);
@@ -241,8 +236,8 @@ mod tests {
 
     #[test]
     fn both_corrupted_commits_are_rejected() {
-        let bytes = corrupt_slot(into_bytes(new_vault()), 0);
-        let bytes = corrupt_slot(bytes, 1);
+        let bytes = corrupt_slot(into_bytes(new_vault()), CommitSlot::A);
+        let bytes = corrupt_slot(bytes, CommitSlot::B);
 
         let error = Storage::open(Cursor::new(bytes), PASSWORD).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
