@@ -45,10 +45,7 @@ impl LeafNode {
             if !valid_entry_offset(entry.offset, entry.length) {
                 return Err(invalid_input());
             }
-            let original = entry.name.as_str().as_bytes();
-            let normalized = entry.name.normalized().as_bytes();
-            put_string(&mut output, original)?;
-            put_string(&mut output, normalized)?;
+            put_string(&mut output, entry.name.as_str().as_bytes())?;
             output.extend_from_slice(&entry.modified_at.to_le_bytes());
             output.extend_from_slice(&entry.offset.to_le_bytes());
             output.extend_from_slice(&entry.length.to_le_bytes());
@@ -65,15 +62,10 @@ impl LeafNode {
         if next_leaf != 0 && !valid_page_offset(next_leaf) {
             return Err(invalid_node());
         }
-        let mut entries =
-            Vec::with_capacity(count.min(bytes.len() / (U16_LEN * 2 + ENTRY_META_LEN)));
+        let per_entry = ENTRY_META_LEN + U16_LEN;
+        let mut entries = Vec::with_capacity(count.min(bytes.len() / per_entry));
         for _ in 0..count {
-            let original = input.string()?;
-            let normalized = input.string()?;
-            let name = PassName::new(original);
-            if name.normalized() != normalized {
-                return Err(invalid_node());
-            }
+            let name = PassName::new(input.string()?);
             let entry = TreeEntry {
                 name,
                 modified_at: input.u32()?,
@@ -998,8 +990,8 @@ mod tests {
             crate::DATA_START + 1
         );
 
-        // count(2) + next_leaf(8) + two strings(2 + 2) + modified_at(4).
-        let offset_start = 18 + 2 * "A".len();
+        // count(2) + next_leaf(8) + one string(2 + 1) + modified_at(4).
+        let offset_start = 14 + U16_LEN + "A".len();
         let length_start = offset_start + 8;
 
         let mut zero_offset = encoded.clone();
@@ -1058,6 +1050,23 @@ mod tests {
             bad_link.encode().unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn new_leaf_encoding_stores_the_name_once() {
+        let leaf = LeafNode {
+            next_leaf: 0,
+            entries: vec![entry("Alpha", 1)],
+        };
+        let bytes = leaf.encode().unwrap();
+        assert_eq!(
+            bytes
+                .windows("Alpha".len())
+                .filter(|w| *w == b"Alpha")
+                .count(),
+            1
+        );
+        assert!(!bytes.windows("alpha".len()).any(|w| w == b"alpha"));
     }
 
     #[test]
