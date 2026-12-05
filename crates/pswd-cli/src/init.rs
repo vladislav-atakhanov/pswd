@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{Error, Result},
     path::PathBuf,
 };
@@ -8,7 +8,7 @@ use pswd_core::{Password, Storage, copy_all};
 
 use crate::{
     colors,
-    utils::{StoragePath, prompt_password},
+    utils::{StoragePath, create_private_new, prompt_password},
 };
 
 fn get_master_password(master: Option<Password>, r: &str, p: &str) -> Result<Password> {
@@ -47,7 +47,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
 
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
-        let mut new = Storage::init(File::create_new(&tmp)?, &new_master)?;
+        let mut new = Storage::init(create_private_new(&tmp)?, &new_master)?;
         if let Err(e) = copy_all(&mut old, &mut new) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
@@ -62,7 +62,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
             colors::path(storage_path)
         );
         let master = get_master_password(new_master, &msg, "Repeat password: ")?;
-        let _storage = Storage::init(File::create_new(storage_path.as_ref())?, &master)?;
+        let _storage = Storage::init(create_private_new(storage_path.as_ref())?, &master)?;
         println!("New storage initialized at {}", colors::path(storage_path))
     };
     Ok(())

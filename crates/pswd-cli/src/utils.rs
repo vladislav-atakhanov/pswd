@@ -17,6 +17,24 @@ pub fn open(path: &StoragePath) -> io::Result<Storage<File>> {
     Storage::open(file, &master)
 }
 
+/// Creates a new file (failing if it exists) that only the owner can read and
+/// write: mode 0600 on Unix, the platform default elsewhere.
+pub fn create_private_new(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create_new(path)
+    }
+}
+
 pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
     let master = rpassword::prompt_password(message)?;
     Ok(Password::from(master))

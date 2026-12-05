@@ -8,7 +8,7 @@ use pswd_core::{Password, Storage};
 
 use crate::{
     colors,
-    utils::{StoragePath, prompt_password},
+    utils::{StoragePath, create_private_new, prompt_password},
 };
 
 /// Repacks `storage_path` into a fresh container without the append-only
@@ -21,7 +21,7 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
 
     let mut tmp: PathBuf = path.to_owned();
     tmp.as_mut_os_string().push(".new");
-    let new_file = File::create_new(&tmp)?;
+    let new_file = create_private_new(&tmp)?;
     let result = (|| {
         let mut new = Storage::init(new_file, master)?;
         pswd_core::copy_all(&mut old, &mut new)
@@ -182,6 +182,21 @@ mod tests {
             assert_eq!(content, format!("secret-{i}"));
         }
         drop(storage);
+        clean(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compacted_vault_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("private.pswd");
+        clean(&path);
+        insert_garbage(&path, MASTER);
+        compact_with(&path.to_string_lossy().parse().unwrap(), &master_password()).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         clean(&path);
     }
 
