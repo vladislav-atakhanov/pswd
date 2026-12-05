@@ -564,7 +564,7 @@ struct ChildRef {
     minimum: String,
 }
 
-fn build_tree<B: StorageBackend>(
+pub(crate) fn build_tree<B: StorageBackend>(
     backend: &mut B,
     page_store: &mut PageStore,
     generation: u64,

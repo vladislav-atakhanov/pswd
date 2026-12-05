@@ -270,17 +270,42 @@ impl<B: StorageBackend> Storage<B> {
 
 /// Copies every entry from `src` into `dst`, preserving names and
 /// modification times. Append-only garbage accumulated in `src` is not
-/// copied, so `dst` ends up compacted. A fresh container should be passed
-/// as `dst` (for example one made with [`Storage::init`]).
+/// copied: the data records and the whole tree are rebuilt in one pass, so
+/// `dst` ends up compacted. A fresh container should be passed as `dst`
+/// (for example one made with [`Storage::init`]).
 pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
     src: &mut Storage<B1>,
     dst: &mut Storage<B2>,
 ) -> Result<()> {
-    for (name, modified_at) in src.search("")? {
-        let mut content = src.read(name.as_str())?;
-        dst.insert(name.as_str(), &mut content, modified_at)?;
+    let entries = src.search("")?;
+    if entries.is_empty() {
+        return Ok(());
     }
-    Ok(())
+
+    let mut tree_entries = Vec::with_capacity(entries.len());
+    for (name, modified_at) in entries {
+        let mut content = Zeroizing::new(Vec::new());
+        src.read(name.as_str())?.read_to_end(&mut content)?;
+        let data = data::write(&mut dst.backend, &dst.header.vault_key, &content)?;
+        let modified_at = u32::try_from(modified_at.as_secs() / 60)
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
+        tree_entries.push(tree::TreeEntry {
+            name,
+            modified_at,
+            offset: data.offset,
+            length: data.length,
+        });
+    }
+    dst.backend.sync()?;
+
+    let generation = dst
+        .generation()
+        .checked_add(1)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+    let mut page_store = PageStore::new(&mut dst.backend, &dst.header.vault_key)?;
+    let root = tree::build_tree(&mut dst.backend, &mut page_store, generation, tree_entries)?;
+    dst.backend.sync()?;
+    dst.commit_root(root)
 }
 
 #[cfg(test)]
@@ -542,9 +567,9 @@ mod tests {
         for ((name, _), content) in got.iter().zip(contents.iter()) {
             assert_eq!(read_to_string(dst.read(name.as_str()).unwrap()), *content);
         }
-        // Fresh container: generation starts at zero and only counts the
-        // copied inserts; the old append-only growth is discarded.
-        assert_eq!(dst.generation(), expected.len() as u64);
+        // The whole tree is rebuilt in one commit, so the old append-only
+        // growth is discarded and the generation resets to a single step.
+        assert_eq!(dst.generation(), 1);
         assert_ne!(dst.root(), 0);
         assert!(into_bytes_ref(&dst).len() <= into_bytes_ref(&src).len());
     }

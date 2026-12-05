@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::Result,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use pswd_core::{Password, Storage};
@@ -35,6 +35,12 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    // Make the rename itself durable, not just the file contents.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()?;
 
     println!("Compacted {}", colors::path(storage_path));
     Ok(())
@@ -129,6 +135,53 @@ mod tests {
             "compacted file should be smaller: {after} < {before}"
         );
         assert!(!tmp_path(&path).exists());
+        clean(&path);
+    }
+
+    #[test]
+    fn compact_builds_a_dense_tree_for_many_entries() {
+        const N: usize = 40;
+        let path = temp_path("dense.pswd");
+        clean(&path);
+        let master = master_password();
+
+        // Source is what N individual inserts produce.
+        let mut storage = Storage::init(File::create_new(&path).unwrap(), MASTER).unwrap();
+        for i in 0..N {
+            let content = format!("secret-{i}");
+            storage
+                .insert(
+                    &format!("entry-{i:03}"),
+                    &mut content.as_bytes(),
+                    std::time::Duration::from_secs(60 * (i as u64 + 1)),
+                )
+                .unwrap();
+        }
+        drop(storage);
+        let inserted_size = fs::metadata(&path).unwrap().len();
+
+        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+        let compacted_size = fs::metadata(&path).unwrap().len();
+
+        assert!(
+            compacted_size * 2 < inserted_size,
+            "bulk rebuild should be clearly denser: {compacted_size} vs {inserted_size}"
+        );
+
+        let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
+        let entries = storage.search("").unwrap();
+        assert_eq!(entries.len(), N);
+        for i in 0..N {
+            let name = format!("entry-{i:03}");
+            let mut content = String::new();
+            storage
+                .read(&name)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, format!("secret-{i}"));
+        }
+        drop(storage);
         clean(&path);
     }
 
