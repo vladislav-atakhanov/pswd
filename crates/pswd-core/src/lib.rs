@@ -21,6 +21,20 @@ pub use pass_name::PassName;
 use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;
 
+/// Reads one commit slot, treating only corrupt data as an absent slot.
+/// Real I/O errors are propagated instead of being silently ignored.
+fn read_commit<B: StorageBackend>(
+    backend: &mut B,
+    vault_key: &[u8],
+    slot: CommitSlot,
+) -> Result<Option<CommitRecord>> {
+    match CommitRecord::read_from(backend, vault_key, slot) {
+        Ok(record) => Ok(Some(record)),
+        Err(error) if error.kind() == ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct Storage<B: StorageBackend> {
     backend: B,
     header: Header,
@@ -60,11 +74,9 @@ impl<B: StorageBackend> Storage<B> {
         let header = Header::read_from(&mut backend, master_password)?;
 
         backend.seek(SeekFrom::Start(CommitSlot::A.offset()))?;
-        let first =
-            CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), CommitSlot::A).ok();
+        let first = read_commit(&mut backend, header.vault_key.as_slice(), CommitSlot::A)?;
         backend.seek(SeekFrom::Start(CommitSlot::B.offset()))?;
-        let second =
-            CommitRecord::read_from(&mut backend, header.vault_key.as_slice(), CommitSlot::B).ok();
+        let second = read_commit(&mut backend, header.vault_key.as_slice(), CommitSlot::B)?;
 
         let (active_slot, active_commit) = [(CommitSlot::A, first), (CommitSlot::B, second)]
             .into_iter()
