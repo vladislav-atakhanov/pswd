@@ -25,7 +25,6 @@ pub const MAX_PLAINTEXT: usize = CIPHER_AREA_LEN - TAG_LEN - LENGTH_LEN;
 pub enum PageKind {
     TreeLeaf = 1,
     TreeInternal = 2,
-    Data = 3,
 }
 
 impl PageKind {
@@ -33,7 +32,6 @@ impl PageKind {
         match value {
             1 => Some(Self::TreeLeaf),
             2 => Some(Self::TreeInternal),
-            3 => Some(Self::Data),
             _ => None,
         }
     }
@@ -45,7 +43,6 @@ impl PageKind {
 
 pub struct PageStore {
     tree_key: Zeroizing<[u8; 32]>,
-    data_key: Zeroizing<[u8; 32]>,
     next_offset: u64,
 }
 
@@ -55,24 +52,11 @@ impl PageStore {
         let mut tree_key = Zeroizing::new([0u8; 32]);
         hkdf.expand(b"pswd-tree", tree_key.as_mut())
             .map_err(|_| Error::other("Could not derive tree page key"))?;
-        let mut data_key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"pswd-data", data_key.as_mut())
-            .map_err(|_| Error::other("Could not derive data page key"))?;
 
-        let len = backend.len()?;
-        let relative_len = len.max(DATA_START) - DATA_START;
-        let next_offset = DATA_START
-            .checked_add(
-                relative_len
-                    .checked_add(PAGE_SIZE as u64 - 1)
-                    .map(|len| len / PAGE_SIZE as u64 * PAGE_SIZE as u64)
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Backend length overflow"))?,
-            )
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Backend length overflow"))?;
+        let next_offset = backend.len()?.max(DATA_START);
 
         Ok(Self {
             tree_key,
-            data_key,
             next_offset,
         })
     }
@@ -99,7 +83,7 @@ impl PageStore {
         let mut nonce = [0u8; NONCE_LEN];
         fill(&mut nonce)?;
 
-        let cipher = XChaCha20Poly1305::new(self.key(kind).as_ref().into());
+        let cipher = XChaCha20Poly1305::new(self.key().as_ref().into());
         let plaintext_len = plaintext.len() as u16;
         let aad = page_aad(offset, kind, generation, chunk_index, plaintext_len);
         let encrypted = cipher
@@ -134,7 +118,7 @@ impl PageStore {
         expected_generation: u64,
         expected_chunk_index: u32,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if offset < DATA_START || !(offset - DATA_START).is_multiple_of(PAGE_SIZE as u64) {
+        if offset < DATA_START {
             return Err(invalid_page());
         }
         let end = offset
@@ -173,7 +157,7 @@ impl PageStore {
         }
 
         let encrypted_len = plaintext_len + TAG_LEN;
-        let cipher = XChaCha20Poly1305::new(self.key(kind).as_ref().into());
+        let cipher = XChaCha20Poly1305::new(self.key().as_ref().into());
         cipher
             .decrypt(
                 XNonce::from_slice(&page[13..13 + NONCE_LEN]),
@@ -190,37 +174,8 @@ impl PageStore {
         self.next_offset
     }
 
-    pub(crate) fn generation_at<B: StorageBackend>(
-        &self,
-        backend: &mut B,
-        offset: u64,
-    ) -> Result<u64> {
-        if offset < DATA_START || !(offset - DATA_START).is_multiple_of(PAGE_SIZE as u64) {
-            return Err(invalid_page());
-        }
-        let end = offset.checked_add(9).ok_or_else(invalid_page)?;
-        if end > backend.len()? {
-            return Err(invalid_page());
-        }
-        let mut header = [0u8; 9];
-        backend.seek(SeekFrom::Start(offset))?;
-        backend.read_exact(&mut header).map_err(|error| {
-            if error.kind() == ErrorKind::UnexpectedEof {
-                invalid_page()
-            } else {
-                error
-            }
-        })?;
-        Ok(u64::from_le_bytes(
-            header[1..9].try_into().map_err(|_| invalid_page())?,
-        ))
-    }
-
-    fn key(&self, kind: PageKind) -> &Zeroizing<[u8; 32]> {
-        match kind {
-            PageKind::TreeLeaf | PageKind::TreeInternal => &self.tree_key,
-            PageKind::Data => &self.data_key,
-        }
+    fn key(&self) -> &Zeroizing<[u8; 32]> {
+        &self.tree_key
     }
 }
 
@@ -259,20 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_all_page_kinds_and_max_payload() {
+    fn round_trip_both_page_kinds_and_max_payload() {
         let (mut backend, mut store) = store();
-        for (kind, chunk) in [
-            (PageKind::TreeLeaf, 0),
-            (PageKind::TreeInternal, 0),
-            (PageKind::Data, 4),
-        ] {
+        for kind in [PageKind::TreeLeaf, PageKind::TreeInternal] {
             let data = vec![kind.as_u8(); MAX_PLAINTEXT];
             let offset = store
-                .alloc_write(&mut backend, kind, GENERATION, chunk, &data)
+                .alloc_write(&mut backend, kind, GENERATION, 0, &data)
                 .unwrap();
             assert_eq!(
                 store
-                    .read(&mut backend, offset, kind, GENERATION, chunk)
+                    .read(&mut backend, offset, kind, GENERATION, 0)
                     .unwrap()
                     .as_slice(),
                 data
@@ -284,7 +235,7 @@ mod tests {
     fn tampered_page_fields_and_ciphertext_are_rejected() {
         let (mut backend, mut store) = store();
         let offset = store
-            .alloc_write(&mut backend, PageKind::Data, GENERATION, 3, b"secret")
+            .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"secret")
             .unwrap();
         let ciphertext_len = b"secret".len() + TAG_LEN;
         for byte in [0, 1, 9, 13, HEADER_LEN, HEADER_LEN + ciphertext_len - 1] {
@@ -292,7 +243,7 @@ mod tests {
             bytes[offset as usize + byte] ^= 1;
             let mut tampered = Cursor::new(bytes);
             let error = store
-                .read(&mut tampered, offset, PageKind::Data, GENERATION, 3)
+                .read(&mut tampered, offset, PageKind::TreeLeaf, GENERATION, 0)
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
         }
@@ -305,7 +256,7 @@ mod tests {
             .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"tree")
             .unwrap();
         for (kind, generation, chunk) in [
-            (PageKind::Data, GENERATION, 0),
+            (PageKind::TreeInternal, GENERATION, 0),
             (PageKind::TreeLeaf, GENERATION + 1, 0),
             (PageKind::TreeLeaf, GENERATION, 1),
         ] {
@@ -346,15 +297,22 @@ mod tests {
         assert_eq!(crate::commit::COMMIT_B_OFFSET, 160);
         let (mut backend, mut store) = store();
         assert_eq!(store.next_offset(), DATA_START);
-        let unaligned_backend = Cursor::new(vec![0; (DATA_START + 1) as usize]);
+        let mut unaligned = Cursor::new(vec![0; (DATA_START + 1) as usize]);
+        let mut unaligned_store = PageStore::new(&mut unaligned, &KEY).unwrap();
+        assert_eq!(unaligned_store.next_offset(), DATA_START + 1);
+        let offset = unaligned_store
+            .alloc_write(&mut unaligned, PageKind::TreeLeaf, GENERATION, 0, b"one")
+            .unwrap();
+        assert_eq!(offset, DATA_START + 1);
         assert_eq!(
-            PageStore::new(&mut unaligned_backend.clone(), &KEY)
+            unaligned_store
+                .read(&mut unaligned, offset, PageKind::TreeLeaf, GENERATION, 0)
                 .unwrap()
-                .next_offset(),
-            DATA_START + PAGE_SIZE as u64
+                .as_slice(),
+            b"one"
         );
         let first = store
-            .alloc_write(&mut backend, PageKind::Data, GENERATION, 0, b"one")
+            .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"one")
             .unwrap();
         assert_eq!(first, DATA_START);
         assert_eq!(store.next_offset(), first + PAGE_SIZE as u64);
@@ -362,7 +320,7 @@ mod tests {
             store
                 .alloc_write(
                     &mut backend,
-                    PageKind::Data,
+                    PageKind::TreeLeaf,
                     GENERATION,
                     0,
                     &vec![0; MAX_PLAINTEXT + 1],
@@ -378,7 +336,7 @@ mod tests {
         let (mut backend, mut store) = store();
         let plaintext = vec![0x5a; 256];
         let offset = store
-            .alloc_write(&mut backend, PageKind::Data, GENERATION, 0, &plaintext)
+            .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, &plaintext)
             .unwrap() as usize;
         assert!(
             !backend.get_ref()[offset..offset + PAGE_SIZE]

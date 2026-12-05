@@ -4,8 +4,8 @@ use std::{
 };
 
 mod backend;
-pub mod blob;
 mod commit;
+mod data;
 mod header;
 mod page;
 mod pass_name;
@@ -125,19 +125,12 @@ impl<B: StorageBackend> Storage<B> {
     }
 
     fn read_entry(&mut self, entry: &tree::TreeEntry) -> Result<Zeroizing<Vec<u8>>> {
-        if entry.length == 0 {
-            return Ok(Zeroizing::new(Vec::new()));
-        }
-        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        let generation = page_store.generation_at(&mut self.backend, entry.offset)?;
-        let blob = blob::BlobRef {
-            offset: entry.offset,
-            length: entry.length,
-        };
-        let mut reader = blob::read_blob(&mut self.backend, &page_store, generation, blob);
-        let mut content = Zeroizing::new(Vec::new());
-        reader.read_to_end(&mut content)?;
-        Ok(content)
+        data::read(
+            &mut self.backend,
+            &self.header.vault_key,
+            entry.offset,
+            entry.length,
+        )
     }
 
     pub fn exists(&mut self, name: &str) -> Result<bool> {
@@ -168,9 +161,9 @@ impl<B: StorageBackend> Storage<B> {
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
         let root = self.root();
-        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        let blob = blob::write_blob(&mut self.backend, &mut page_store, generation, &content)?;
+        let data = data::write(&mut self.backend, &self.header.vault_key, &content)?;
         self.backend.sync()?;
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         let new_root = tree::upsert_at(
             &mut self.backend,
             &mut page_store,
@@ -180,8 +173,8 @@ impl<B: StorageBackend> Storage<B> {
             tree::TreeEntry {
                 name: PassName::new(name),
                 modified_at,
-                offset: blob.offset,
-                length: blob.length,
+                offset: data.offset,
+                length: data.length,
             },
         )?;
         self.backend.sync()?;

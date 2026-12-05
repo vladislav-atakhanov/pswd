@@ -42,6 +42,9 @@ impl LeafNode {
         output.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
         output.extend_from_slice(&self.next_leaf.to_le_bytes());
         for entry in &self.entries {
+            if !valid_entry_offset(entry.offset, entry.length) {
+                return Err(invalid_input());
+            }
             let original = entry.name.as_str().as_bytes();
             let normalized = entry.name.normalized().as_bytes();
             put_string(&mut output, original)?;
@@ -77,7 +80,7 @@ impl LeafNode {
                 offset: input.u64()?,
                 length: input.u64()?,
             };
-            if !valid_page_offset(entry.offset) {
+            if !valid_entry_offset(entry.offset, entry.length) {
                 return Err(invalid_node());
             }
             entries.push(entry);
@@ -485,7 +488,15 @@ fn check_input_size(bytes: &[u8]) -> Result<()> {
 }
 
 fn valid_page_offset(offset: u64) -> bool {
-    offset >= crate::DATA_START && (offset - crate::DATA_START).is_multiple_of(PAGE_SIZE as u64)
+    offset >= crate::DATA_START
+}
+
+fn valid_entry_offset(offset: u64, length: u64) -> bool {
+    if length == 0 {
+        offset == 0
+    } else {
+        offset >= crate::DATA_START
+    }
 }
 
 fn validate_sorted<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
@@ -597,7 +608,7 @@ mod tests {
     #[test]
     fn leaf_and_internal_nodes_round_trip_and_reject_bad_payloads() {
         let leaf = LeafNode {
-            next_leaf: crate::DATA_START + PAGE_SIZE as u64,
+            next_leaf: crate::DATA_START + 1,
             entries: vec![entry("Alpha", 4), entry("Béta", 3)],
         };
         assert_eq!(
@@ -609,7 +620,10 @@ mod tests {
         );
         let internal = InternalNode {
             separators: vec!["beta".into()],
-            children: vec![crate::DATA_START, crate::DATA_START + PAGE_SIZE as u64],
+            children: vec![
+                crate::DATA_START + 1,
+                crate::DATA_START + PAGE_SIZE as u64 + 1,
+            ],
         };
         assert_eq!(
             InternalNode::decode(&internal.encode().unwrap())
@@ -630,6 +644,85 @@ mod tests {
         assert_eq!(
             InternalNode::decode(&[0, 0, 0]).unwrap_err().kind(),
             ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn entry_offsets_require_zero_for_empty_and_data_start_otherwise() {
+        let valid = LeafNode {
+            next_leaf: 0,
+            entries: vec![TreeEntry {
+                name: PassName::new("A"),
+                modified_at: 1,
+                offset: crate::DATA_START + 1,
+                length: 2,
+            }],
+        };
+        let encoded = valid.encode().unwrap();
+        assert_eq!(
+            LeafNode::decode(&encoded).unwrap().entries[0].offset,
+            crate::DATA_START + 1
+        );
+
+        // count(2) + next_leaf(8) + two strings(2 + 2) + modified_at(4).
+        let offset_start = 18 + 2 * "A".len();
+        let length_start = offset_start + 8;
+
+        let mut zero_offset = encoded.clone();
+        zero_offset[offset_start..offset_start + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            LeafNode::decode(&zero_offset).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let mut zero_length = encoded.clone();
+        zero_length[length_start..length_start + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            LeafNode::decode(&zero_length).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let empty = LeafNode {
+            next_leaf: 0,
+            entries: vec![TreeEntry {
+                length: 0,
+                offset: 0,
+                ..valid.entries[0].clone()
+            }],
+        };
+        assert_eq!(
+            LeafNode::decode(&empty.encode().unwrap()).unwrap().entries[0].length,
+            0
+        );
+
+        for broken in [
+            TreeEntry {
+                offset: 0,
+                ..valid.entries[0].clone()
+            },
+            TreeEntry {
+                length: 0,
+                ..valid.entries[0].clone()
+            },
+            TreeEntry {
+                offset: crate::DATA_START - 1,
+                ..valid.entries[0].clone()
+            },
+        ] {
+            let node = LeafNode {
+                next_leaf: 0,
+                entries: vec![broken],
+            };
+            assert_eq!(node.encode().unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+
+        let bad_link = LeafNode {
+            next_leaf: crate::DATA_START - 1,
+            entries: Vec::new(),
+        };
+        assert_eq!(
+            bad_link.encode().unwrap_err().kind(),
+            ErrorKind::InvalidInput
         );
     }
 
