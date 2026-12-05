@@ -45,7 +45,15 @@ impl CommitSlot {
 
 const TAG_LEN: usize = 16;
 const COMMIT_INFO: &[u8] = b"pswd-commit";
-const COMMIT_NONCE: [u8; 24] = [0u8; 24];
+
+// Unique per record: the slot and the monotonic generation are already
+// authenticated as AAD, so deriving the nonce from them avoids reuse.
+fn commit_nonce(slot: CommitSlot, generation: u64) -> [u8; 24] {
+    let mut nonce = [0u8; 24];
+    nonce[0] = slot.as_u8();
+    nonce[1..9].copy_from_slice(&generation.to_le_bytes());
+    nonce
+}
 
 pub struct CommitRecord {
     root: u64,
@@ -59,7 +67,7 @@ impl CommitRecord {
         let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
         let tag: [u8; TAG_LEN] = cipher
             .encrypt(
-                XNonce::from_slice(&COMMIT_NONCE),
+                XNonce::from_slice(&commit_nonce(slot, generation)),
                 Payload {
                     msg: b"",
                     aad: &commit_aad(slot.as_u8(), root, generation),
@@ -89,7 +97,7 @@ impl CommitRecord {
         let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
         cipher
             .decrypt(
-                XNonce::from_slice(&COMMIT_NONCE),
+                XNonce::from_slice(&commit_nonce(slot, generation)),
                 Payload {
                     msg: &tag,
                     aad: &commit_aad(slot.as_u8(), root, generation),
@@ -188,5 +196,12 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn nonce_differs_per_generation() {
+        let first = CommitRecord::new(42, 7, &VAULT_KEY, CommitSlot::A).unwrap();
+        let second = CommitRecord::new(42, 8, &VAULT_KEY, CommitSlot::A).unwrap();
+        assert_ne!(first.tag, second.tag);
     }
 }
