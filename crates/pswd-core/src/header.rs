@@ -16,6 +16,12 @@ const VAULT_KEY_TAG_LEN: usize = 16;
 const ENCRYPTED_VAULT_KEY_LEN: usize = VAULT_KEY_LEN + VAULT_KEY_TAG_LEN;
 const RESERVED_LEN: usize = 19;
 const KDF_LEN: usize = 12;
+// Bounds for untrusted KDF parameters read from a file. Defaults are
+// 64 MiB / 3 / 1, so these leave generous headroom while preventing an
+// attacker-controlled header from requesting an enormous allocation.
+const MEMORY_COST_MAX: u32 = 1024 * 1024; // 1 GiB, in KiB
+const TIME_COST_MAX: u32 = 10;
+const PARALLELISM_MAX: u32 = 16;
 const VAULT_KEY_AAD_LEN: usize = PSWD_MAGIC.len() + 1 + SALT_LEN + KDF_LEN + NONCE_LEN;
 
 pub struct Header {
@@ -63,6 +69,7 @@ impl Header {
         reader.read_exact(&mut salt)?;
 
         let kdf_parameters = KdfParameters::read_from(reader)?;
+        kdf_parameters.validate()?;
 
         let mut nonce = [0u8; NONCE_LEN];
         reader.read_exact(&mut nonce)?;
@@ -154,6 +161,24 @@ impl KdfParameters {
         writer.write_all(&self.memory_cost.to_le_bytes())?;
         writer.write_all(&self.time_cost.to_le_bytes())?;
         writer.write_all(&self.parallelism.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Rejects untrusted values before they reach Argon2, which would
+    /// otherwise try to allocate the requested amount of memory.
+    fn validate(&self) -> Result<()> {
+        if self.memory_cost == 0
+            || self.memory_cost > MEMORY_COST_MAX
+            || self.time_cost == 0
+            || self.time_cost > TIME_COST_MAX
+            || self.parallelism == 0
+            || self.parallelism > PARALLELISM_MAX
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "KDF parameters out of allowed range",
+            ));
+        }
         Ok(())
     }
 }
@@ -287,6 +312,28 @@ mod tests {
         for offset in [28, 44, 56] {
             let mut tampered = buf.clone();
             tampered[offset] ^= 1;
+            let error = Header::read_from(&mut Cursor::new(tampered), "master")
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn absurd_kdf_parameters_are_rejected() {
+        let header = Header::new().unwrap();
+        let mut buf = Vec::new();
+        header.write_all(&mut buf, "master").unwrap();
+
+        // KDF fields live at 44..56: memory_cost, time_cost, parallelism.
+        for (offset, value) in [
+            (44, u32::MAX),
+            (48, TIME_COST_MAX + 1),
+            (52, PARALLELISM_MAX + 1),
+            (44, 0),
+        ] {
+            let mut tampered = buf.clone();
+            tampered[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             let error = Header::read_from(&mut Cursor::new(tampered), "master")
                 .err()
                 .unwrap();
