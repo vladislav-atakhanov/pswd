@@ -115,7 +115,6 @@ impl PageStore {
         backend: &mut B,
         offset: u64,
         expected_kind: PageKind,
-        expected_generation: u64,
         expected_chunk_index: u32,
     ) -> Result<Zeroizing<Vec<u8>>> {
         if offset < DATA_START {
@@ -141,9 +140,7 @@ impl PageStore {
         let kind = PageKind::from_u8(page[0]).ok_or_else(invalid_page)?;
         let generation = u64::from_le_bytes(page[1..9].try_into().map_err(|_| invalid_page())?);
         let chunk_index = u32::from_le_bytes(page[9..13].try_into().map_err(|_| invalid_page())?);
-        if (kind, generation, chunk_index)
-            != (expected_kind, expected_generation, expected_chunk_index)
-        {
+        if (kind, chunk_index) != (expected_kind, expected_chunk_index) {
             return Err(invalid_page());
         }
 
@@ -223,7 +220,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 store
-                    .read(&mut backend, offset, kind, GENERATION, 0)
+                    .read(&mut backend, offset, kind, 0)
                     .unwrap()
                     .as_slice(),
                 data
@@ -243,7 +240,7 @@ mod tests {
             bytes[offset as usize + byte] ^= 1;
             let mut tampered = Cursor::new(bytes);
             let error = store
-                .read(&mut tampered, offset, PageKind::TreeLeaf, GENERATION, 0)
+                .read(&mut tampered, offset, PageKind::TreeLeaf, 0)
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
         }
@@ -255,14 +252,10 @@ mod tests {
         let offset = store
             .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"tree")
             .unwrap();
-        for (kind, generation, chunk) in [
-            (PageKind::TreeInternal, GENERATION, 0),
-            (PageKind::TreeLeaf, GENERATION + 1, 0),
-            (PageKind::TreeLeaf, GENERATION, 1),
-        ] {
+        for (kind, chunk) in [(PageKind::TreeInternal, 0), (PageKind::TreeLeaf, 1)] {
             assert_eq!(
                 store
-                    .read(&mut backend, offset, kind, generation, chunk)
+                    .read(&mut backend, offset, kind, chunk)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::InvalidData
@@ -274,7 +267,6 @@ mod tests {
                     &mut backend,
                     offset + PAGE_SIZE as u64,
                     PageKind::TreeLeaf,
-                    GENERATION,
                     0,
                 )
                 .unwrap_err()
@@ -283,7 +275,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .read(&mut backend, offset + 1, PageKind::TreeLeaf, GENERATION, 0)
+                .read(&mut backend, offset + 1, PageKind::TreeLeaf, 0)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
@@ -306,7 +298,7 @@ mod tests {
         assert_eq!(offset, DATA_START + 1);
         assert_eq!(
             unaligned_store
-                .read(&mut unaligned, offset, PageKind::TreeLeaf, GENERATION, 0)
+                .read(&mut unaligned, offset, PageKind::TreeLeaf, 0)
                 .unwrap()
                 .as_slice(),
             b"one"

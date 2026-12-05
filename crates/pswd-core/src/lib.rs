@@ -119,9 +119,8 @@ impl<B: StorageBackend> Storage<B> {
 impl<B: StorageBackend> Storage<B> {
     fn entry(&mut self, name: &str) -> Result<Option<tree::TreeEntry>> {
         let root = self.root();
-        let generation = self.generation();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        tree::lookup(&mut self.backend, &page_store, root, generation, name)
+        tree::lookup(&mut self.backend, &page_store, root, name)
     }
 
     fn read_entry(&mut self, entry: &tree::TreeEntry) -> Result<Zeroizing<Vec<u8>>> {
@@ -156,8 +155,8 @@ impl<B: StorageBackend> Storage<B> {
             return Ok(());
         }
 
-        let old_generation = self.generation();
-        let generation = old_generation
+        let generation = self
+            .generation()
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
         let root = self.root();
@@ -168,7 +167,6 @@ impl<B: StorageBackend> Storage<B> {
             &mut self.backend,
             &mut page_store,
             root,
-            old_generation,
             generation,
             tree::TreeEntry {
                 name: PassName::new(name),
@@ -183,9 +181,8 @@ impl<B: StorageBackend> Storage<B> {
 
     pub fn min(&mut self) -> Result<(PassName, Duration)> {
         let root = self.root();
-        let generation = self.generation();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        tree::min(&mut self.backend, &page_store, root, generation)?
+        tree::min(&mut self.backend, &page_store, root)?
             .map(|entry| {
                 (
                     entry.name,
@@ -197,10 +194,9 @@ impl<B: StorageBackend> Storage<B> {
 
     pub fn search(&mut self, query: &str) -> Result<Vec<(PassName, Duration)>> {
         let root = self.root();
-        let generation = self.generation();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         Ok(
-            tree::scan_prefix(&mut self.backend, &page_store, root, generation, query)?
+            tree::scan_prefix(&mut self.backend, &page_store, root, query)?
                 .into_iter()
                 .map(|entry| {
                     (
@@ -223,20 +219,13 @@ impl<B: StorageBackend> Storage<B> {
         if self.entry(name)?.is_none() {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
-        let old_generation = self.generation();
-        let generation = old_generation
+        let generation = self
+            .generation()
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
         let root = self.root();
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        let new_root = tree::remove_at(
-            &mut self.backend,
-            &mut page_store,
-            root,
-            old_generation,
-            generation,
-            name,
-        )?;
+        let new_root = tree::remove_at(&mut self.backend, &mut page_store, root, generation, name)?;
         self.backend.sync()?;
         self.commit_root(new_root)
     }
@@ -255,32 +244,19 @@ impl<B: StorageBackend> Storage<B> {
         if entry.name.as_str() == new {
             return Ok(());
         }
-        let old_generation = self.generation();
-        let generation = old_generation
+        let generation = self
+            .generation()
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         let mut root = self.root();
         if entry.name.normalized() != new_name.normalized() {
-            root = tree::remove_at(
-                &mut self.backend,
-                &mut page_store,
-                root,
-                old_generation,
-                generation,
-                old,
-            )?;
+            root = tree::remove_at(&mut self.backend, &mut page_store, root, generation, old)?;
         }
-        let tree_generation = if entry.name.normalized() != new_name.normalized() {
-            generation
-        } else {
-            old_generation
-        };
         root = tree::upsert_at(
             &mut self.backend,
             &mut page_store,
             root,
-            tree_generation,
             generation,
             tree::TreeEntry {
                 name: new_name,

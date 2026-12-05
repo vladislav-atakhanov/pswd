@@ -155,34 +155,38 @@ pub(crate) fn upsert<B: StorageBackend>(
     generation: u64,
     entry: TreeEntry,
 ) -> Result<u64> {
-    upsert_at(backend, page_store, root, generation, generation, entry)
+    upsert_at(backend, page_store, root, generation, entry)
 }
 
 pub(crate) fn upsert_at<B: StorageBackend>(
     backend: &mut B,
     page_store: &mut PageStore,
     root: u64,
-    read_generation: u64,
     write_generation: u64,
     entry: TreeEntry,
 ) -> Result<u64> {
-    let mut entries = scan_prefix(backend, page_store, root, read_generation, "")?;
-    match entries.binary_search_by(|current| current.name.normalized().cmp(entry.name.normalized()))
-    {
-        Ok(index) => {
-            let current = &entries[index];
-            if current.name.as_str() == entry.name.as_str()
-                && current.modified_at == entry.modified_at
-                && current.offset == entry.offset
-                && current.length == entry.length
-            {
-                return Ok(root);
-            }
-            entries[index] = entry;
-        }
-        Err(index) => entries.insert(index, entry),
+    if root == 0 {
+        return build_tree(backend, page_store, write_generation, vec![entry]);
     }
-    build_tree(backend, page_store, write_generation, entries)
+    match insert_at(backend, page_store, root, write_generation, entry)? {
+        Mutation::Unchanged => Ok(root),
+        Mutation::Node { offset, .. } => Ok(offset),
+        Mutation::Split {
+            offset, sep, right, ..
+        } => {
+            let node = InternalNode {
+                separators: vec![sep],
+                children: vec![offset, right],
+            };
+            page_store.alloc_write(
+                backend,
+                PageKind::TreeInternal,
+                write_generation,
+                0,
+                &node.encode()?,
+            )
+        }
+    }
 }
 
 pub(crate) fn remove<B: StorageBackend>(
@@ -192,24 +196,366 @@ pub(crate) fn remove<B: StorageBackend>(
     generation: u64,
     name: &str,
 ) -> Result<u64> {
-    remove_at(backend, page_store, root, generation, generation, name)
+    remove_at(backend, page_store, root, generation, name)
 }
 
 pub(crate) fn remove_at<B: StorageBackend>(
     backend: &mut B,
     page_store: &mut PageStore,
     root: u64,
-    read_generation: u64,
     write_generation: u64,
     name: &str,
 ) -> Result<u64> {
-    let mut entries = scan_prefix(backend, page_store, root, read_generation, "")?;
-    let key = name.to_lowercase();
-    let Ok(index) = entries.binary_search_by(|entry| entry.name.normalized().cmp(&key)) else {
-        return Ok(root);
+    if root == 0 {
+        return Ok(0);
+    }
+    match remove_node(backend, page_store, root, write_generation, name)? {
+        Mutation::Unchanged => Ok(root),
+        Mutation::Node { offset, .. } => Ok(offset),
+        // Removal never grows a node, so a split cannot happen.
+        Mutation::Split { .. } => Err(invalid_node()),
+    }
+}
+
+enum Node {
+    Leaf(LeafNode),
+    Internal(InternalNode),
+}
+
+enum Mutation {
+    Unchanged,
+    Node {
+        offset: u64,
+        min: MinUpdate,
+    },
+    Split {
+        offset: u64,
+        min: MinUpdate,
+        sep: String,
+        right: u64,
+    },
+}
+
+enum MinUpdate {
+    Same,
+    Now(Option<String>),
+}
+
+fn read_node<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &PageStore,
+    offset: u64,
+) -> Result<Node> {
+    match page_store.read(backend, offset, PageKind::TreeLeaf, 0) {
+        Ok(plaintext) => Ok(Node::Leaf(LeafNode::decode(&plaintext)?)),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            let plaintext = page_store.read(backend, offset, PageKind::TreeInternal, 0)?;
+            Ok(Node::Internal(InternalNode::decode(&plaintext)?))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn normalized_min(entries: &[TreeEntry]) -> Option<String> {
+    entries
+        .first()
+        .map(|entry| entry.name.normalized().to_owned())
+}
+
+fn min_change(old: Option<String>, new: Option<String>) -> MinUpdate {
+    if old == new {
+        MinUpdate::Same
+    } else {
+        MinUpdate::Now(new)
+    }
+}
+
+fn update_separator(node: &mut InternalNode, index: usize, min: &MinUpdate) {
+    if index > 0
+        && let MinUpdate::Now(Some(minimum)) = min
+    {
+        node.separators[index - 1] = minimum.clone();
+    }
+}
+
+/// The minimum update to report to a parent, given the child at `index`.
+fn min_for_parent(node: &InternalNode, index: usize, child: &MinUpdate) -> MinUpdate {
+    if index != 0 {
+        return MinUpdate::Same;
+    }
+    match child {
+        MinUpdate::Same => MinUpdate::Same,
+        MinUpdate::Now(Some(minimum)) => MinUpdate::Now(Some(minimum.clone())),
+        // An empty first child has no minimum; the separator is a safe lower bound.
+        MinUpdate::Now(None) => MinUpdate::Now(node.separators.first().cloned()),
+    }
+}
+
+fn insert_at<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    offset: u64,
+    generation: u64,
+    entry: TreeEntry,
+) -> Result<Mutation> {
+    match read_node(backend, page_store, offset)? {
+        Node::Leaf(leaf) => insert_leaf(backend, page_store, generation, leaf, entry),
+        Node::Internal(node) => {
+            let key = entry.name.normalized().to_owned();
+            let index = node
+                .separators
+                .partition_point(|separator| separator.as_str() <= key.as_str());
+            let mutation = insert_at(backend, page_store, node.children[index], generation, entry)?;
+            insert_internal(backend, page_store, generation, node, index, mutation)
+        }
+    }
+}
+
+fn insert_leaf<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    mut leaf: LeafNode,
+    entry: TreeEntry,
+) -> Result<Mutation> {
+    let old_min = normalized_min(&leaf.entries);
+    match leaf
+        .entries
+        .binary_search_by(|current| current.name.normalized().cmp(entry.name.normalized()))
+    {
+        Ok(index) => {
+            let current = &leaf.entries[index];
+            if current.name.as_str() == entry.name.as_str()
+                && current.modified_at == entry.modified_at
+                && current.offset == entry.offset
+                && current.length == entry.length
+            {
+                return Ok(Mutation::Unchanged);
+            }
+            leaf.entries[index] = entry;
+        }
+        Err(index) => leaf.entries.insert(index, entry),
+    }
+    let min = min_change(old_min, normalized_min(&leaf.entries));
+    match leaf.encode() {
+        Ok(plaintext) => {
+            let offset =
+                page_store.alloc_write(backend, PageKind::TreeLeaf, generation, 0, &plaintext)?;
+            Ok(Mutation::Node { offset, min })
+        }
+        Err(_) => {
+            // shortcut: after a split the previous leaf still links to the old
+            // page, so the leaf chain is not authoritative; scans walk the tree.
+            // Upgrade to a maintained linked list if chain iteration is needed.
+            let right_entries = leaf.entries.split_off(leaf.entries.len() / 2);
+            let right = LeafNode {
+                next_leaf: leaf.next_leaf,
+                entries: right_entries,
+            };
+            let sep = right.entries[0].name.normalized().to_owned();
+            let right = page_store.alloc_write(
+                backend,
+                PageKind::TreeLeaf,
+                generation,
+                0,
+                &right.encode()?,
+            )?;
+            let left = LeafNode {
+                next_leaf: right,
+                entries: leaf.entries,
+            };
+            let min = MinUpdate::Now(normalized_min(&left.entries));
+            let offset = page_store.alloc_write(
+                backend,
+                PageKind::TreeLeaf,
+                generation,
+                0,
+                &left.encode()?,
+            )?;
+            Ok(Mutation::Split {
+                offset,
+                min,
+                sep,
+                right,
+            })
+        }
+    }
+}
+
+fn insert_internal<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    mut node: InternalNode,
+    index: usize,
+    mutation: Mutation,
+) -> Result<Mutation> {
+    let min = match mutation {
+        Mutation::Unchanged => return Ok(Mutation::Unchanged),
+        Mutation::Node { offset, min } => {
+            node.children[index] = offset;
+            update_separator(&mut node, index, &min);
+            min_for_parent(&node, index, &min)
+        }
+        Mutation::Split {
+            offset,
+            min,
+            sep,
+            right,
+        } => {
+            node.children[index] = offset;
+            node.children.insert(index + 1, right);
+            node.separators.insert(index, sep);
+            update_separator(&mut node, index, &min);
+            if index == 0 {
+                match &min {
+                    MinUpdate::Same => MinUpdate::Same,
+                    MinUpdate::Now(Some(minimum)) => MinUpdate::Now(Some(minimum.clone())),
+                    MinUpdate::Now(None) => MinUpdate::Now(node.separators.first().cloned()),
+                }
+            } else {
+                MinUpdate::Same
+            }
+        }
     };
-    entries.remove(index);
-    build_tree(backend, page_store, write_generation, entries)
+    match node.encode() {
+        Ok(plaintext) => {
+            let offset = page_store.alloc_write(
+                backend,
+                PageKind::TreeInternal,
+                generation,
+                0,
+                &plaintext,
+            )?;
+            Ok(Mutation::Node { offset, min })
+        }
+        Err(_) => split_internal(backend, page_store, generation, node),
+    }
+}
+
+fn split_internal<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    node: InternalNode,
+) -> Result<Mutation> {
+    let mid = node.children.len() / 2;
+    let sep = node.separators[mid - 1].clone();
+    let left = InternalNode {
+        separators: node.separators[..mid - 1].to_vec(),
+        children: node.children[..mid].to_vec(),
+    };
+    let right = InternalNode {
+        separators: node.separators[mid..].to_vec(),
+        children: node.children[mid..].to_vec(),
+    };
+    let min = MinUpdate::Now(leftmost_min(backend, page_store, &left)?);
+    let right = page_store.alloc_write(
+        backend,
+        PageKind::TreeInternal,
+        generation,
+        0,
+        &right.encode()?,
+    )?;
+    let offset = page_store.alloc_write(
+        backend,
+        PageKind::TreeInternal,
+        generation,
+        0,
+        &left.encode()?,
+    )?;
+    Ok(Mutation::Split {
+        offset,
+        min,
+        sep,
+        right,
+    })
+}
+
+/// Minimum key reachable from the leftmost child, or a safe lower bound when
+/// that subtree is empty.
+fn leftmost_min<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &PageStore,
+    node: &InternalNode,
+) -> Result<Option<String>> {
+    let mut seen = HashSet::new();
+    let mut offset = node.children[0];
+    let mut fallback = node.separators.first().cloned();
+    loop {
+        if !seen.insert(offset) {
+            return Err(invalid_node());
+        }
+        match read_node(backend, page_store, offset)? {
+            Node::Leaf(leaf) => return Ok(normalized_min(&leaf.entries).or(fallback)),
+            Node::Internal(inner) => {
+                offset = inner.children[0];
+                if let Some(separator) = inner.separators.first() {
+                    fallback = Some(separator.clone());
+                }
+            }
+        }
+    }
+}
+
+fn remove_node<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    offset: u64,
+    generation: u64,
+    name: &str,
+) -> Result<Mutation> {
+    match read_node(backend, page_store, offset)? {
+        Node::Leaf(leaf) => remove_leaf(backend, page_store, generation, leaf, name),
+        Node::Internal(mut node) => {
+            let key = name.to_lowercase();
+            let index = node
+                .separators
+                .partition_point(|separator| separator.as_str() <= key.as_str());
+            let mutation =
+                remove_node(backend, page_store, node.children[index], generation, name)?;
+            let min = match mutation {
+                Mutation::Unchanged => return Ok(Mutation::Unchanged),
+                Mutation::Node { offset, min, .. } => {
+                    node.children[index] = offset;
+                    update_separator(&mut node, index, &min);
+                    min_for_parent(&node, index, &min)
+                }
+                Mutation::Split { .. } => return Err(invalid_node()),
+            };
+            let plaintext = node.encode()?;
+            let offset = page_store.alloc_write(
+                backend,
+                PageKind::TreeInternal,
+                generation,
+                0,
+                &plaintext,
+            )?;
+            Ok(Mutation::Node { offset, min })
+        }
+    }
+}
+
+fn remove_leaf<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    mut leaf: LeafNode,
+    name: &str,
+) -> Result<Mutation> {
+    let key = name.to_lowercase();
+    let old_min = normalized_min(&leaf.entries);
+    let Ok(index) = leaf
+        .entries
+        .binary_search_by(|entry| entry.name.normalized().cmp(&key))
+    else {
+        return Ok(Mutation::Unchanged);
+    };
+    leaf.entries.remove(index);
+    let min = min_change(old_min, normalized_min(&leaf.entries));
+    let plaintext = leaf.encode()?;
+    let offset = page_store.alloc_write(backend, PageKind::TreeLeaf, generation, 0, &plaintext)?;
+    Ok(Mutation::Node { offset, min })
 }
 
 #[derive(Clone)]
@@ -326,14 +672,12 @@ pub(crate) fn lookup<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
     root: u64,
-    generation: u64,
     query: &str,
 ) -> Result<Option<TreeEntry>> {
     let query = query.to_lowercase();
-    let Some(leaf) = descend(backend, page_store, root, generation, &query)? else {
+    let Some(leaf) = descend(backend, page_store, root, &query)? else {
         return Ok(None);
     };
-    let leaf = leaf.1;
     Ok(leaf
         .entries
         .binary_search_by(|entry| entry.name.normalized().cmp(&query))
@@ -345,90 +689,95 @@ pub(crate) fn scan_prefix<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
     root: u64,
-    generation: u64,
     query: &str,
 ) -> Result<Vec<TreeEntry>> {
     let prefix = query.to_lowercase();
-    let Some(mut leaf) = descend(backend, page_store, root, generation, &prefix)? else {
-        return Ok(Vec::new());
-    };
     let mut results = Vec::new();
-    let mut seen_pages = HashSet::new();
-    let mut previous: Option<String> = None;
-    let mut first_leaf = true;
-    loop {
-        if !seen_pages.insert(leaf.0) {
-            return Err(invalid_node());
-        }
-        let node = leaf.1;
-        let start = if first_leaf {
-            node.entries
-                .partition_point(|entry| entry.name.normalized() < prefix.as_str())
-        } else {
-            0
-        };
-        first_leaf = false;
-        for entry in &node.entries[start..] {
-            let key = entry.name.normalized();
-            if previous.as_deref().is_some_and(|previous| previous >= key) {
-                return Err(invalid_node());
+    let mut seen = HashSet::new();
+    let mut previous = None;
+    walk_entries(
+        backend,
+        page_store,
+        root,
+        &mut seen,
+        &mut previous,
+        &mut |entry| {
+            if entry.name.normalized().starts_with(&prefix) {
+                results.push(entry.clone());
             }
-            previous = Some(key.to_owned());
-            if !key.starts_with(&prefix) {
-                return Ok(results);
-            }
-            results.push(entry.clone());
-        }
-        if node.next_leaf == 0 {
-            return Ok(results);
-        }
-        leaf = read_leaf(backend, page_store, node.next_leaf, generation)?;
+        },
+    )?;
+    Ok(results)
+}
+
+/// Walks leaves in key order through the tree (not the leaf links), validating
+/// that keys are strictly increasing.
+fn walk_entries<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &PageStore,
+    offset: u64,
+    seen: &mut HashSet<u64>,
+    previous: &mut Option<String>,
+    visit: &mut dyn FnMut(&TreeEntry),
+) -> Result<()> {
+    if offset == 0 {
+        return Ok(());
     }
+    if !seen.insert(offset) {
+        return Err(invalid_node());
+    }
+    match read_node(backend, page_store, offset)? {
+        Node::Leaf(leaf) => {
+            for entry in &leaf.entries {
+                let key = entry.name.normalized();
+                if previous.as_deref().is_some_and(|previous| previous >= key) {
+                    return Err(invalid_node());
+                }
+                *previous = Some(key.to_owned());
+                visit(entry);
+            }
+        }
+        Node::Internal(node) => {
+            for child in node.children {
+                walk_entries(backend, page_store, child, seen, previous, visit)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn min<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
     root: u64,
-    generation: u64,
 ) -> Result<Option<TreeEntry>> {
-    let Some(mut leaf) = descend(backend, page_store, root, generation, "")? else {
-        return Ok(None);
-    };
-    let mut best = None;
-    let mut seen_pages = HashSet::new();
-    let mut previous: Option<String> = None;
-    loop {
-        if !seen_pages.insert(leaf.0) {
-            return Err(invalid_node());
-        }
-        for entry in &leaf.1.entries {
-            let key = entry.name.normalized();
-            if previous.as_deref().is_some_and(|previous| previous >= key) {
-                return Err(invalid_node());
-            }
-            previous = Some(key.to_owned());
+    let mut best: Option<TreeEntry> = None;
+    let mut seen = HashSet::new();
+    let mut previous = None;
+    walk_entries(
+        backend,
+        page_store,
+        root,
+        &mut seen,
+        &mut previous,
+        &mut |entry| {
             if best
                 .as_ref()
-                .is_none_or(|current: &TreeEntry| entry.modified_at < current.modified_at)
+                .is_none_or(|current| entry.modified_at < current.modified_at)
             {
                 best = Some(entry.clone());
             }
-        }
-        if leaf.1.next_leaf == 0 {
-            return Ok(best);
-        }
-        leaf = read_leaf(backend, page_store, leaf.1.next_leaf, generation)?;
-    }
+        },
+    )?;
+    Ok(best)
 }
 
 fn descend<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
     mut offset: u64,
-    generation: u64,
     key: &str,
-) -> Result<Option<(u64, LeafNode)>> {
+) -> Result<Option<LeafNode>> {
     if offset == 0 {
         return Ok(None);
     }
@@ -437,31 +786,16 @@ fn descend<B: StorageBackend>(
         if !seen.insert(offset) {
             return Err(invalid_node());
         }
-        let plaintext = page_store.read(backend, offset, PageKind::TreeLeaf, generation, 0);
-        match plaintext {
-            Ok(plaintext) => return Ok(Some((offset, LeafNode::decode(&plaintext)?))),
-            Err(error) if error.kind() == ErrorKind::InvalidData => {
-                let plaintext =
-                    page_store.read(backend, offset, PageKind::TreeInternal, generation, 0)?;
-                let node = InternalNode::decode(&plaintext)?;
+        match read_node(backend, page_store, offset)? {
+            Node::Leaf(leaf) => return Ok(Some(leaf)),
+            Node::Internal(node) => {
                 let index = node
                     .separators
                     .partition_point(|separator| separator.as_str() <= key);
                 offset = node.children[index];
             }
-            Err(error) => return Err(error),
         }
     }
-}
-
-fn read_leaf<B: StorageBackend>(
-    backend: &mut B,
-    page_store: &PageStore,
-    offset: u64,
-    generation: u64,
-) -> Result<(u64, LeafNode)> {
-    let plaintext = page_store.read(backend, offset, PageKind::TreeLeaf, generation, 0)?;
-    Ok((offset, LeafNode::decode(&plaintext)?))
 }
 
 fn put_string(output: &mut Vec<u8>, value: &[u8]) -> Result<()> {
@@ -761,7 +1095,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            lookup(&mut backend, &store, root, GENERATION, "bEtA")
+            lookup(&mut backend, &store, root, "bEtA")
                 .unwrap()
                 .unwrap()
                 .name
@@ -769,18 +1103,18 @@ mod tests {
             "Beta"
         );
         assert!(
-            lookup(&mut backend, &store, root, GENERATION, "missing")
+            lookup(&mut backend, &store, root, "missing")
                 .unwrap()
                 .is_none()
         );
-        let names: Vec<_> = scan_prefix(&mut backend, &store, root, GENERATION, "be")
+        let names: Vec<_> = scan_prefix(&mut backend, &store, root, "be")
             .unwrap()
             .into_iter()
             .map(|entry| entry.name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["Beta", "Betamax"]);
         assert_eq!(
-            min(&mut backend, &store, root, GENERATION)
+            min(&mut backend, &store, root)
                 .unwrap()
                 .unwrap()
                 .name
@@ -795,7 +1129,7 @@ mod tests {
         let root = upsert(&mut backend, &mut store, 0, GENERATION, entry("Alpha", 4)).unwrap();
         assert_ne!(root, 0);
         assert_eq!(
-            lookup(&mut backend, &store, root, GENERATION, "alpha")
+            lookup(&mut backend, &store, root, "alpha")
                 .unwrap()
                 .unwrap()
                 .name
@@ -830,22 +1164,22 @@ mod tests {
             entry("aLPHa", 9),
         )
         .unwrap();
-        let current = lookup(&mut backend, &store, replaced, GENERATION, "ALPHA")
+        let current = lookup(&mut backend, &store, replaced, "ALPHA")
             .unwrap()
             .unwrap();
         assert_eq!(current.name.as_str(), "aLPHa");
         assert_eq!(current.modified_at, 9);
         let empty = remove(&mut backend, &mut store, replaced, GENERATION, "alpha").unwrap();
-        assert_eq!(empty, 0);
+        assert_ne!(empty, 0);
         assert!(
-            lookup(&mut backend, &store, empty, GENERATION, "alpha")
+            lookup(&mut backend, &store, empty, "alpha")
                 .unwrap()
                 .is_none()
         );
     }
 
     #[test]
-    fn mutations_split_rebalance_and_shrink_with_correct_leaf_links() {
+    fn mutations_split_and_shrink() {
         let (mut backend, mut store) = store();
         let mut root = 0;
         // Long keys keep internal fanout small, exercising multiple internal levels too.
@@ -860,30 +1194,16 @@ mod tests {
             )
             .unwrap();
         }
-        let entries = scan_prefix(&mut backend, &store, root, GENERATION, "").unwrap();
+        let entries = scan_prefix(&mut backend, &store, root, "").unwrap();
         assert_eq!(entries.len(), 36);
         assert!(root != 0);
-        let mut leaf = descend(&mut backend, &store, root, GENERATION, "")
-            .unwrap()
-            .unwrap();
-        let mut traversed = Vec::new();
-        loop {
-            traversed.extend(
-                leaf.1
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.normalized().to_owned()),
-            );
-            if leaf.1.next_leaf == 0 {
-                break;
-            }
-            leaf = read_leaf(&mut backend, &store, leaf.1.next_leaf, GENERATION).unwrap();
-        }
         assert_eq!(
-            traversed,
             entries
                 .iter()
-                .map(|entry| entry.name.normalized().to_owned())
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            (0..36)
+                .map(|index| format!("{index:03}-{}", "x".repeat(700)))
                 .collect::<Vec<_>>()
         );
 
@@ -892,9 +1212,7 @@ mod tests {
             root = remove(&mut backend, &mut store, root, GENERATION, &key).unwrap();
         }
         assert_eq!(
-            scan_prefix(&mut backend, &store, root, GENERATION, "")
-                .unwrap()
-                .len(),
+            scan_prefix(&mut backend, &store, root, "").unwrap().len(),
             1
         );
         root = remove(
@@ -905,13 +1223,12 @@ mod tests {
             &format!("035-{}", "x".repeat(700)),
         )
         .unwrap();
-        assert_eq!(root, 0);
+        assert_ne!(root, 0);
         assert_eq!(
-            min(&mut backend, &store, root, GENERATION)
-                .unwrap()
-                .is_none(),
-            true
+            scan_prefix(&mut backend, &store, root, "").unwrap().len(),
+            0
         );
+        assert_eq!(min(&mut backend, &store, root).unwrap().is_none(), true);
     }
 
     #[test]
@@ -961,10 +1278,10 @@ mod tests {
                     assert_eq!(store.next_offset(), before_offset);
                 }
             }
-            let entries = scan_prefix(&mut backend, &store, root, GENERATION, "").unwrap();
+            let entries = scan_prefix(&mut backend, &store, root, "").unwrap();
             assert_eq!(entries.len(), expected.len());
             for (normalized, (original, modified_at, offset, length)) in &expected {
-                let actual = lookup(&mut backend, &store, root, GENERATION, normalized)
+                let actual = lookup(&mut backend, &store, root, normalized)
                     .unwrap()
                     .unwrap();
                 assert_eq!(actual.name.as_str(), original);
@@ -981,7 +1298,7 @@ mod tests {
                 expected.keys().map(String::as_str).collect::<Vec<_>>()
             );
             assert_eq!(
-                min(&mut backend, &store, root, GENERATION)
+                min(&mut backend, &store, root)
                     .unwrap()
                     .map(|entry| entry.modified_at),
                 expected.values().map(|entry| entry.1).min()
@@ -990,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_pages_and_leaf_cycles_are_rejected() {
+    fn corrupted_pages_and_tree_cycles_are_rejected() {
         let (mut backend, mut store) = store();
         let leaf = write_leaf(
             &mut backend,
@@ -1003,29 +1320,242 @@ mod tests {
         let mut corrupted = backend.get_ref().clone();
         corrupted[leaf as usize + 40] ^= 1;
         assert_eq!(
-            lookup(&mut Cursor::new(corrupted), &store, leaf, GENERATION, "a")
+            lookup(&mut Cursor::new(corrupted), &store, leaf, "a")
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
         );
 
-        let first_offset = store.next_offset();
-        let second_offset = first_offset + PAGE_SIZE as u64;
-        let first = LeafNode {
-            next_leaf: second_offset,
-            entries: vec![entry("A", 0)],
+        let offset = store.next_offset();
+        let cyclic = InternalNode {
+            separators: vec!["b".into()],
+            children: vec![offset, offset],
         };
-        assert_eq!(write_leaf(&mut backend, &mut store, &first), first_offset);
-        let second = LeafNode {
-            next_leaf: first_offset,
-            entries: vec![entry("B", 1)],
-        };
-        assert_eq!(write_leaf(&mut backend, &mut store, &second), second_offset);
         assert_eq!(
-            scan_prefix(&mut backend, &store, first_offset, GENERATION, "")
+            store
+                .alloc_write(
+                    &mut backend,
+                    PageKind::TreeInternal,
+                    GENERATION,
+                    0,
+                    &cyclic.encode().unwrap(),
+                )
+                .unwrap(),
+            offset
+        );
+        assert_eq!(
+            scan_prefix(&mut backend, &store, offset, "")
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
+        );
+    }
+
+    fn depth_for(backend: &mut Cursor<Vec<u8>>, store: &PageStore, root: u64, key: &str) -> usize {
+        let mut offset = root;
+        let mut depth = 0;
+        loop {
+            depth += 1;
+            match read_node(backend, store, offset).unwrap() {
+                Node::Leaf(_) => return depth,
+                Node::Internal(node) => {
+                    let index = node
+                        .separators
+                        .partition_point(|separator| separator.as_str() <= key);
+                    offset = node.children[index];
+                }
+            }
+        }
+    }
+
+    fn leaf_offsets(backend: &mut Cursor<Vec<u8>>, store: &PageStore, root: u64) -> Vec<u64> {
+        let mut leaves = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(offset) = stack.pop() {
+            if offset == 0 || !seen.insert(offset) {
+                continue;
+            }
+            match read_node(backend, store, offset).unwrap() {
+                Node::Leaf(_) => leaves.push(offset),
+                Node::Internal(node) => stack.extend(node.children),
+            }
+        }
+        leaves.sort_unstable();
+        leaves
+    }
+
+    #[test]
+    fn path_copy_writes_only_the_path_and_shares_untouched_leaves() {
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        for index in 0..24 {
+            let key = format!("{index:03}-{}", "x".repeat(300));
+            root = upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&key, index),
+            )
+            .unwrap();
+        }
+        let max_key = format!("{:03}-{}", 23, "x".repeat(300));
+        let depth = depth_for(&mut backend, &store, root, &max_key);
+        let old_leaves = leaf_offsets(&mut backend, &store, root);
+        let old_root = root;
+        let before = store.next_offset();
+
+        root = upsert(
+            &mut backend,
+            &mut store,
+            root,
+            GENERATION,
+            entry(&max_key, 999),
+        )
+        .unwrap();
+
+        let written = (store.next_offset() - before) / PAGE_SIZE as u64;
+        assert!(
+            written as usize <= depth + 1,
+            "wrote {written} pages for depth {depth}"
+        );
+        let new_leaves = leaf_offsets(&mut backend, &store, root);
+        let shared = old_leaves
+            .iter()
+            .filter(|leaf| new_leaves.contains(leaf))
+            .count();
+        assert!(
+            shared >= old_leaves.len() - 1,
+            "only {shared}/{} leaves were shared",
+            old_leaves.len()
+        );
+        assert_eq!(
+            lookup(&mut backend, &store, root, &max_key)
+                .unwrap()
+                .unwrap()
+                .modified_at,
+            999
+        );
+        // The previous root is still a complete, readable snapshot.
+        assert_eq!(
+            lookup(&mut backend, &store, old_root, &max_key)
+                .unwrap()
+                .unwrap()
+                .modified_at,
+            23
+        );
+    }
+
+    #[test]
+    fn inserting_and_removing_a_new_minimum_keeps_lookups_correct() {
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        for index in 0..30 {
+            let key = format!("{index:03}-{}", "x".repeat(300));
+            root = upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&key, index),
+            )
+            .unwrap();
+        }
+        let new_min = format!("000-{}", "0".repeat(300));
+        root = upsert(
+            &mut backend,
+            &mut store,
+            root,
+            GENERATION,
+            entry(&new_min, 100),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(&mut backend, &store, root, &new_min)
+                .unwrap()
+                .unwrap()
+                .modified_at,
+            100
+        );
+        for index in 0..30 {
+            let key = format!("{index:03}-{}", "x".repeat(300));
+            assert!(lookup(&mut backend, &store, root, &key).unwrap().is_some());
+        }
+
+        root = remove(&mut backend, &mut store, root, GENERATION, &new_min).unwrap();
+        assert!(
+            lookup(&mut backend, &store, root, &new_min)
+                .unwrap()
+                .is_none()
+        );
+        let first = format!("000-{}", "x".repeat(300));
+        root = remove(&mut backend, &mut store, root, GENERATION, &first).unwrap();
+        assert!(
+            lookup(&mut backend, &store, root, &first)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lookup(
+                &mut backend,
+                &store,
+                root,
+                &format!("001-{}", "x".repeat(300))
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn scan_prefix_order_survives_a_series_of_edits() {
+        use std::collections::BTreeMap;
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        let mut expected = BTreeMap::new();
+        for index in 0..20 {
+            let name = format!("Key-{index:02}");
+            root = upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&name, index),
+            )
+            .unwrap();
+            expected.insert(name.to_lowercase(), name);
+        }
+        for index in (0..20).step_by(2) {
+            let name = format!("Key-{index:02}");
+            root = remove(&mut backend, &mut store, root, GENERATION, &name).unwrap();
+            expected.remove(&name.to_lowercase());
+        }
+        for index in (1..20).step_by(4) {
+            let name = format!("Key-{index:02}");
+            root = upsert(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&name, 100 + index),
+            )
+            .unwrap();
+        }
+        let got: Vec<_> = scan_prefix(&mut backend, &store, root, "key-")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name.normalized().to_owned())
+            .collect();
+        assert_eq!(got, expected.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(
+            scan_prefix(&mut backend, &store, root, "key-1")
+                .unwrap()
+                .len(),
+            expected
+                .keys()
+                .filter(|key| key.starts_with("key-1"))
+                .count()
         );
     }
 }
