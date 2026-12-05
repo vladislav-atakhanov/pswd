@@ -123,6 +123,15 @@ impl<B: StorageBackend> Storage<B> {
         Ok((&mut self.backend, page_store))
     }
 
+    /// Bytes reachable from the active root: header, commit slots, live tree
+    /// pages and the data records of live entries. The rest of the file is
+    /// garbage left behind by the append-only writes.
+    pub fn live_bytes(&mut self) -> Result<u64> {
+        let root = self.root();
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        tree::live_bytes(&mut self.backend, &page_store, root)
+    }
+
     pub fn into_inner(self) -> B {
         self.backend
     }
@@ -426,6 +435,43 @@ mod tests {
         assert_eq!(storage.generation(), 0);
         assert!(storage.search("").unwrap().is_empty());
         assert_eq!(storage.min().unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn live_bytes_of_empty_vault_is_data_start() {
+        let mut storage = new_vault();
+        assert_eq!(storage.live_bytes().unwrap(), DATA_START);
+        assert_eq!(into_bytes_ref(&storage).len() as u64, DATA_START);
+    }
+
+    #[test]
+    fn live_bytes_never_exceeds_file_length() {
+        let mut storage = new_vault();
+        for (name, content) in [("alpha", "one"), ("beta", "two"), ("gamma", "three")] {
+            storage
+                .insert(name, &mut content.as_bytes(), Duration::ZERO)
+                .unwrap();
+            assert!(storage.live_bytes().unwrap() <= into_bytes_ref(&storage).len() as u64);
+        }
+    }
+
+    #[test]
+    fn overwriting_grows_the_file_but_not_live_bytes() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"v0".as_slice(), Duration::ZERO)
+            .unwrap();
+        let live = storage.live_bytes().unwrap();
+        let size = into_bytes_ref(&storage).len();
+
+        for value in ["v1", "v2", "v3", "v4", "v5"] {
+            storage
+                .insert("alpha", &mut value.as_bytes(), Duration::ZERO)
+                .unwrap();
+        }
+
+        assert!(into_bytes_ref(&storage).len() > size);
+        assert_eq!(storage.live_bytes().unwrap(), live);
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub(crate) enum Commands {
     #[command(name = "compact", alias = "gc")]
     Compact { storage: Option<StoragePath> },
 
+    /// Show storage size and garbage.
+    Info,
+
     #[command(hide = true)]
     ClearClipboard {
         #[arg(long)]

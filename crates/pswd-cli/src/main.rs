@@ -143,6 +143,21 @@ fn run() -> Result<()> {
                 .map_err(Error::other)?;
             storage.insert(&name, &mut content.as_bytes(), now)
         }
+        Info => {
+            let mut storage = open(&args.path)?;
+            let file_size = std::fs::metadata(args.path.as_ref())?.len();
+            let live = storage.live_bytes()?;
+            let garbage = file_size.saturating_sub(live);
+            let garbage_pct = if file_size == 0 {
+                0
+            } else {
+                garbage.saturating_mul(100) / file_size
+            };
+            println!(
+                "File: {file_size} bytes, live: {live} bytes, garbage: {garbage} bytes ({garbage_pct}%)"
+            );
+            Ok(())
+        }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
     }
 }

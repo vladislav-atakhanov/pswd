@@ -738,6 +738,35 @@ fn walk_entries<B: StorageBackend>(
     Ok(())
 }
 
+/// Counts the bytes reachable from `root`: the header and commit slots, the
+/// tree pages, and the data records referenced by the live entries.
+pub(crate) fn live_bytes<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &PageStore,
+    root: u64,
+) -> Result<u64> {
+    let mut seen = HashSet::new();
+    let mut previous = None;
+    let mut data_bytes = 0u64;
+    walk_entries(
+        backend,
+        page_store,
+        root,
+        &mut seen,
+        &mut previous,
+        &mut |entry| {
+            if entry.length != 0 {
+                // nonce (24) + ciphertext (length) + tag (16)
+                data_bytes = data_bytes.saturating_add(entry.length.saturating_add(24 + 16));
+            }
+        },
+    )?;
+    let pages = (seen.len() as u64).saturating_mul(PAGE_SIZE as u64);
+    Ok(crate::DATA_START
+        .saturating_add(data_bytes)
+        .saturating_add(pages))
+}
+
 pub(crate) fn min<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
