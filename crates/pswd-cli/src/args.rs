@@ -103,8 +103,5 @@ pub(crate) enum Commands {
     ClearClipboard {
         #[arg(long)]
         time: NonZeroU64,
-
-        #[arg(long)]
-        hash: String,
     },
 }

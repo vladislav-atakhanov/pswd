@@ -135,7 +135,9 @@ fn run() -> Result<()> {
                 let mut reader = replace_first_line(storage.read(&name)?, &password)?;
                 storage.insert(&name, &mut reader, now)?;
             } else {
-                storage.insert(&name, &mut password.as_bytes(), now)?;
+                let mut content = password.clone();
+                content.push('\n');
+                storage.insert(&name, &mut content.as_bytes(), now)?;
             }
             if clip {
                 clipboard::copy(display_name(&name), &password, args.timeout)
@@ -178,7 +180,7 @@ fn run() -> Result<()> {
             println!("Garbage: {garbage} / {file_size} ({percent}%)");
             Ok(())
         }
-        ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
+        ClearClipboard { time } => clipboard::clear(time),
     }
 }
 
