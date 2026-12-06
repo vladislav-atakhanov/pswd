@@ -11,14 +11,15 @@ use zeroize::Zeroizing;
 
 use crate::StorageBackend;
 
+/// Maximum page size. Pages are variable-length; this bounds a single page.
 pub const PAGE_SIZE: usize = 4096;
 pub const DATA_START: u64 = 192;
-const HEADER_LEN: usize = 1 + 8 + 4 + 24;
+const HEADER_LEN: usize = 1 + 8 + 4 + 24 + 2;
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const LENGTH_LEN: usize = 2;
-const CIPHER_AREA_LEN: usize = PAGE_SIZE - HEADER_LEN;
-pub const MAX_PLAINTEXT: usize = CIPHER_AREA_LEN - TAG_LEN - LENGTH_LEN;
+const LENGTH_OFFSET: usize = 1 + 8 + 4 + NONCE_LEN;
+pub const MAX_PLAINTEXT: usize = PAGE_SIZE - HEADER_LEN - TAG_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -77,9 +78,6 @@ impl PageStore {
         }
 
         let offset = self.next_offset;
-        let next_offset = offset
-            .checked_add(PAGE_SIZE as u64)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Page offset overflow"))?;
         let mut nonce = [0u8; NONCE_LEN];
         fill(&mut nonce)?;
 
@@ -96,13 +94,20 @@ impl PageStore {
             )
             .map_err(|_| Error::other("Could not encrypt page"))?;
 
-        let mut page = [0u8; PAGE_SIZE];
-        page[0] = kind.as_u8();
-        page[1..9].copy_from_slice(&generation.to_le_bytes());
-        page[9..13].copy_from_slice(&chunk_index.to_le_bytes());
-        page[13..13 + NONCE_LEN].copy_from_slice(&nonce);
-        page[HEADER_LEN..HEADER_LEN + encrypted.len()].copy_from_slice(&encrypted);
-        page[PAGE_SIZE - LENGTH_LEN..].copy_from_slice(&plaintext_len.to_le_bytes());
+        let total_len = HEADER_LEN
+            .checked_add(encrypted.len())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Page offset overflow"))?;
+        let next_offset = offset
+            .checked_add(total_len as u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Page offset overflow"))?;
+
+        let mut page = Vec::with_capacity(total_len);
+        page.push(kind.as_u8());
+        page.extend_from_slice(&generation.to_le_bytes());
+        page.extend_from_slice(&chunk_index.to_le_bytes());
+        page.extend_from_slice(&nonce);
+        page.extend_from_slice(&plaintext_len.to_le_bytes());
+        page.extend_from_slice(&encrypted);
 
         backend.seek(SeekFrom::Start(offset))?;
         backend.write_all(&page)?;
@@ -120,16 +125,16 @@ impl PageStore {
         if offset < DATA_START {
             return Err(invalid_page());
         }
-        let end = offset
-            .checked_add(PAGE_SIZE as u64)
+        let header_end = offset
+            .checked_add(HEADER_LEN as u64)
             .ok_or_else(invalid_page)?;
-        if end > backend.len()? {
+        if header_end > backend.len()? {
             return Err(invalid_page());
         }
 
-        let mut page = [0u8; PAGE_SIZE];
+        let mut header = [0u8; HEADER_LEN];
         backend.seek(SeekFrom::Start(offset))?;
-        backend.read_exact(&mut page).map_err(|e| {
+        backend.read_exact(&mut header).map_err(|e| {
             if e.kind() == ErrorKind::UnexpectedEof {
                 invalid_page()
             } else {
@@ -137,34 +142,68 @@ impl PageStore {
             }
         })?;
 
-        let kind = PageKind::from_u8(page[0]).ok_or_else(invalid_page)?;
-        let generation = u64::from_le_bytes(page[1..9].try_into().map_err(|_| invalid_page())?);
-        let chunk_index = u32::from_le_bytes(page[9..13].try_into().map_err(|_| invalid_page())?);
+        let (kind, generation, chunk_index, plaintext_len) = parse_header(&header)?;
         if (kind, chunk_index) != (expected_kind, expected_chunk_index) {
             return Err(invalid_page());
         }
 
-        let plaintext_len = u16::from_le_bytes(
-            page[PAGE_SIZE - LENGTH_LEN..]
-                .try_into()
-                .map_err(|_| invalid_page())?,
-        ) as usize;
-        if plaintext_len > MAX_PLAINTEXT {
+        let body_len = plaintext_len + TAG_LEN;
+        let total_len = HEADER_LEN + body_len;
+        let end = offset
+            .checked_add(total_len as u64)
+            .ok_or_else(invalid_page)?;
+        if end > backend.len()? {
             return Err(invalid_page());
         }
+        let mut body = vec![0u8; body_len];
+        backend.read_exact(&mut body).map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                invalid_page()
+            } else {
+                e
+            }
+        })?;
 
-        let encrypted_len = plaintext_len + TAG_LEN;
         let cipher = XChaCha20Poly1305::new(self.key().as_ref().into());
         cipher
             .decrypt(
-                XNonce::from_slice(&page[13..13 + NONCE_LEN]),
+                XNonce::from_slice(&header[13..13 + NONCE_LEN]),
                 Payload {
-                    msg: &page[HEADER_LEN..HEADER_LEN + encrypted_len],
+                    msg: &body,
                     aad: &page_aad(offset, kind, generation, chunk_index, plaintext_len as u16),
                 },
             )
             .map(Zeroizing::new)
             .map_err(|_| invalid_page())
+    }
+
+    /// Total stored length (header, ciphertext and tag) of the page at `offset`.
+    pub fn stored_len<B: StorageBackend>(&self, backend: &mut B, offset: u64) -> Result<u64> {
+        if offset < DATA_START {
+            return Err(invalid_page());
+        }
+        let header_end = offset
+            .checked_add(HEADER_LEN as u64)
+            .ok_or_else(invalid_page)?;
+        if header_end > backend.len()? {
+            return Err(invalid_page());
+        }
+        let mut header = [0u8; HEADER_LEN];
+        backend.seek(SeekFrom::Start(offset))?;
+        backend.read_exact(&mut header).map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                invalid_page()
+            } else {
+                e
+            }
+        })?;
+        let (_, _, _, plaintext_len) = parse_header(&header)?;
+        let total_len = (HEADER_LEN + plaintext_len + TAG_LEN) as u64;
+        let end = offset.checked_add(total_len).ok_or_else(invalid_page)?;
+        if end > backend.len()? {
+            return Err(invalid_page());
+        }
+        Ok(total_len)
     }
 
     pub fn next_offset(&self) -> u64 {
@@ -174,6 +213,21 @@ impl PageStore {
     fn key(&self) -> &Zeroizing<[u8; 32]> {
         &self.tree_key
     }
+}
+
+fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(PageKind, u64, u32, usize)> {
+    let kind = PageKind::from_u8(header[0]).ok_or_else(invalid_page)?;
+    let generation = u64::from_le_bytes(header[1..9].try_into().map_err(|_| invalid_page())?);
+    let chunk_index = u32::from_le_bytes(header[9..13].try_into().map_err(|_| invalid_page())?);
+    let plaintext_len = u16::from_le_bytes(
+        header[LENGTH_OFFSET..LENGTH_OFFSET + LENGTH_LEN]
+            .try_into()
+            .map_err(|_| invalid_page())?,
+    ) as usize;
+    if plaintext_len > MAX_PLAINTEXT {
+        return Err(invalid_page());
+    }
+    Ok((kind, generation, chunk_index, plaintext_len))
 }
 
 fn page_aad(
@@ -235,7 +289,15 @@ mod tests {
             .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"secret")
             .unwrap();
         let ciphertext_len = b"secret".len() + TAG_LEN;
-        for byte in [0, 1, 9, 13, HEADER_LEN, HEADER_LEN + ciphertext_len - 1] {
+        for byte in [
+            0,
+            1,
+            9,
+            13,
+            LENGTH_OFFSET,
+            HEADER_LEN,
+            HEADER_LEN + ciphertext_len - 1,
+        ] {
             let mut bytes = backend.get_ref().clone();
             bytes[offset as usize + byte] ^= 1;
             let mut tampered = Cursor::new(bytes);
@@ -261,14 +323,10 @@ mod tests {
                 ErrorKind::InvalidData
             );
         }
+        let stored = store.stored_len(&mut backend, offset).unwrap();
         assert_eq!(
             store
-                .read(
-                    &mut backend,
-                    offset + PAGE_SIZE as u64,
-                    PageKind::TreeLeaf,
-                    0,
-                )
+                .read(&mut backend, offset + stored, PageKind::TreeLeaf, 0)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
@@ -307,7 +365,17 @@ mod tests {
             .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"one")
             .unwrap();
         assert_eq!(first, DATA_START);
-        assert_eq!(store.next_offset(), first + PAGE_SIZE as u64);
+        let first_len = (HEADER_LEN + b"one".len() + TAG_LEN) as u64;
+        assert_eq!(store.next_offset(), first + first_len);
+        assert_eq!(store.stored_len(&mut backend, first).unwrap(), first_len);
+        let second = store
+            .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, b"two")
+            .unwrap();
+        assert_eq!(second, first + first_len);
+        assert_eq!(
+            store.next_offset(),
+            second + (HEADER_LEN + b"two".len() + TAG_LEN) as u64
+        );
         assert_eq!(
             store
                 .alloc_write(
@@ -330,8 +398,9 @@ mod tests {
         let offset = store
             .alloc_write(&mut backend, PageKind::TreeLeaf, GENERATION, 0, &plaintext)
             .unwrap() as usize;
+        let stored = store.stored_len(&mut backend, offset as u64).unwrap() as usize;
         assert!(
-            !backend.get_ref()[offset..offset + PAGE_SIZE]
+            !backend.get_ref()[offset..offset + stored]
                 .windows(plaintext.len())
                 .any(|window| window == plaintext)
         );

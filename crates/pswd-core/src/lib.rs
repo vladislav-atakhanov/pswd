@@ -475,6 +475,23 @@ mod tests {
     }
 
     #[test]
+    fn first_insert_has_no_garbage_then_overwrite_adds_garbage() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"v0".as_slice(), Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            storage.live_bytes().unwrap(),
+            into_bytes_ref(&storage).len() as u64
+        );
+
+        storage
+            .insert("alpha", &mut b"v1".as_slice(), Duration::ZERO)
+            .unwrap();
+        assert!(into_bytes_ref(&storage).len() as u64 > storage.live_bytes().unwrap());
+    }
+
+    #[test]
     fn storage_insert_read_exists_round_trip() {
         let mut storage = new_vault();
         assert!(!storage.exists("alpha").unwrap());

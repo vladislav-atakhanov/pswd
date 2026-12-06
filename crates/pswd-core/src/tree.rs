@@ -19,7 +19,6 @@ pub(crate) struct TreeEntry {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LeafNode {
-    pub(crate) next_leaf: u64,
     pub(crate) entries: Vec<TreeEntry>,
 }
 
@@ -32,15 +31,12 @@ pub(crate) struct InternalNode {
 
 impl LeafNode {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        if self.entries.len() > u16::MAX as usize
-            || self.next_leaf != 0 && !valid_page_offset(self.next_leaf)
-        {
+        if self.entries.len() > u16::MAX as usize {
             return Err(invalid_input());
         }
         validate_sorted(self.entries.iter().map(|entry| entry.name.normalized()))?;
         let mut output = Vec::new();
         output.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-        output.extend_from_slice(&self.next_leaf.to_le_bytes());
         for entry in &self.entries {
             if !valid_entry_offset(entry.offset, entry.length) {
                 return Err(invalid_input());
@@ -58,10 +54,6 @@ impl LeafNode {
         check_input_size(bytes)?;
         let mut input = Input::new(bytes);
         let count = input.u16()? as usize;
-        let next_leaf = input.u64()?;
-        if next_leaf != 0 && !valid_page_offset(next_leaf) {
-            return Err(invalid_node());
-        }
         let per_entry = ENTRY_META_LEN + U16_LEN;
         let mut entries = Vec::with_capacity(count.min(bytes.len() / per_entry));
         for _ in 0..count {
@@ -80,7 +72,7 @@ impl LeafNode {
         input.finish()?;
         validate_sorted(entries.iter().map(|entry| entry.name.normalized()))
             .map_err(|_| invalid_node())?;
-        Ok(Self { next_leaf, entries })
+        Ok(Self { entries })
     }
 }
 
@@ -336,12 +328,8 @@ fn insert_leaf<B: StorageBackend>(
             Ok(Mutation::Node { offset, min })
         }
         Err(_) => {
-            // shortcut: after a split the previous leaf still links to the old
-            // page, so the leaf chain is not authoritative; scans walk the tree.
-            // Upgrade to a maintained linked list if chain iteration is needed.
             let right_entries = leaf.entries.split_off(leaf.entries.len() / 2);
             let right = LeafNode {
-                next_leaf: leaf.next_leaf,
                 entries: right_entries,
             };
             let sep = right.entries[0].name.normalized().to_owned();
@@ -353,7 +341,6 @@ fn insert_leaf<B: StorageBackend>(
                 &right.encode()?,
             )?;
             let left = LeafNode {
-                next_leaf: right,
                 entries: leaf.entries,
             };
             let min = MinUpdate::Now(normalized_min(&left.entries));
@@ -570,7 +557,6 @@ pub(crate) fn build_tree<B: StorageBackend>(
     for entry in entries {
         chunk.push(entry);
         if (LeafNode {
-            next_leaf: 0,
             entries: chunk.clone(),
         })
         .encode()
@@ -583,7 +569,6 @@ pub(crate) fn build_tree<B: StorageBackend>(
             chunks.push(std::mem::take(&mut chunk));
             chunk.push(last);
             LeafNode {
-                next_leaf: 0,
                 entries: chunk.clone(),
             }
             .encode()?;
@@ -594,17 +579,8 @@ pub(crate) fn build_tree<B: StorageBackend>(
     }
 
     let mut level = Vec::with_capacity(chunks.len());
-    let mut offsets = Vec::with_capacity(chunks.len());
-    let mut next_offset = page_store.next_offset();
-    for _ in &chunks {
-        offsets.push(next_offset);
-        next_offset = next_offset
-            .checked_add(PAGE_SIZE as u64)
-            .ok_or_else(invalid_input)?;
-    }
-    for (index, entries) in chunks.into_iter().enumerate() {
-        let next_leaf = offsets.get(index + 1).copied().unwrap_or(0);
-        let node = LeafNode { next_leaf, entries };
+    for entries in chunks {
+        let node = LeafNode { entries };
         let offset =
             page_store.alloc_write(backend, PageKind::TreeLeaf, generation, 0, &node.encode()?)?;
         level.push(ChildRef {
@@ -761,7 +737,10 @@ pub(crate) fn live_bytes<B: StorageBackend>(
             }
         },
     )?;
-    let pages = (seen.len() as u64).saturating_mul(PAGE_SIZE as u64);
+    let mut pages = 0u64;
+    for offset in &seen {
+        pages = pages.saturating_add(page_store.stored_len(backend, *offset)?);
+    }
     Ok(crate::DATA_START
         .saturating_add(data_bytes)
         .saturating_add(pages))
@@ -963,7 +942,6 @@ mod tests {
     #[test]
     fn leaf_and_internal_nodes_round_trip_and_reject_bad_payloads() {
         let leaf = LeafNode {
-            next_leaf: crate::DATA_START + 1,
             entries: vec![entry("Alpha", 4), entry("Béta", 3)],
         };
         assert_eq!(
@@ -975,10 +953,7 @@ mod tests {
         );
         let internal = InternalNode {
             separators: vec!["beta".into()],
-            children: vec![
-                crate::DATA_START + 1,
-                crate::DATA_START + PAGE_SIZE as u64 + 1,
-            ],
+            children: vec![crate::DATA_START + 1, crate::DATA_START + 2],
         };
         assert_eq!(
             InternalNode::decode(&internal.encode().unwrap())
@@ -1005,7 +980,6 @@ mod tests {
     #[test]
     fn entry_offsets_require_zero_for_empty_and_data_start_otherwise() {
         let valid = LeafNode {
-            next_leaf: 0,
             entries: vec![TreeEntry {
                 name: PassName::new("A"),
                 modified_at: 1,
@@ -1019,8 +993,8 @@ mod tests {
             crate::DATA_START + 1
         );
 
-        // count(2) + next_leaf(8) + one string(2 + 1) + modified_at(4).
-        let offset_start = 14 + U16_LEN + "A".len();
+        // count(2) + one string(2 + 1) + modified_at(4).
+        let offset_start = 2 + U16_LEN + "A".len() + 4;
         let length_start = offset_start + 8;
 
         let mut zero_offset = encoded.clone();
@@ -1038,7 +1012,6 @@ mod tests {
         );
 
         let empty = LeafNode {
-            next_leaf: 0,
             entries: vec![TreeEntry {
                 length: 0,
                 offset: 0,
@@ -1065,26 +1038,15 @@ mod tests {
             },
         ] {
             let node = LeafNode {
-                next_leaf: 0,
                 entries: vec![broken],
             };
             assert_eq!(node.encode().unwrap_err().kind(), ErrorKind::InvalidInput);
         }
-
-        let bad_link = LeafNode {
-            next_leaf: crate::DATA_START - 1,
-            entries: Vec::new(),
-        };
-        assert_eq!(
-            bad_link.encode().unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
     }
 
     #[test]
     fn new_leaf_encoding_stores_the_name_once() {
         let leaf = LeafNode {
-            next_leaf: 0,
             entries: vec![entry("Alpha", 1)],
         };
         let bytes = leaf.encode().unwrap();
@@ -1105,7 +1067,6 @@ mod tests {
             &mut backend,
             &mut store,
             &LeafNode {
-                next_leaf: 0,
                 entries: vec![entry("Beta", 2), entry("Betamax", 1), entry("Zulu", 0)],
             },
         );
@@ -1113,7 +1074,6 @@ mod tests {
             &mut backend,
             &mut store,
             &LeafNode {
-                next_leaf: right,
                 entries: vec![entry("Alpha", 4), entry("Baker", 3)],
             },
         );
@@ -1351,7 +1311,6 @@ mod tests {
             &mut backend,
             &mut store,
             &LeafNode {
-                next_leaf: 0,
                 entries: vec![entry("A", 0)],
             },
         );
@@ -1453,10 +1412,10 @@ mod tests {
         )
         .unwrap();
 
-        let written = (store.next_offset() - before) / PAGE_SIZE as u64;
+        let written_bytes = store.next_offset() - before;
         assert!(
-            written as usize <= depth + 1,
-            "wrote {written} pages for depth {depth}"
+            written_bytes <= (depth as u64 + 1) * PAGE_SIZE as u64,
+            "wrote {written_bytes} bytes for depth {depth}"
         );
         let new_leaves = leaf_offsets(&mut backend, &store, root);
         let shared = old_leaves
