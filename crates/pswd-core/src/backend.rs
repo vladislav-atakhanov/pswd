@@ -36,6 +36,3 @@ impl StorageBackend for Cursor<Vec<u8>> {
         Ok(self.get_ref().len() as u64)
     }
 }
-
-/// Convenience alias for an in-memory [`Storage`](crate::Storage) backend.
-pub type MemBackend = Cursor<Vec<u8>>;

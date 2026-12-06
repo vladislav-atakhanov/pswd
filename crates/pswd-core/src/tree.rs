@@ -132,16 +132,6 @@ impl InternalNode {
     }
 }
 
-pub(crate) fn upsert<B: StorageBackend>(
-    backend: &mut B,
-    page_store: &mut PageStore,
-    root: u64,
-    generation: u64,
-    entry: TreeEntry,
-) -> Result<u64> {
-    upsert_at(backend, page_store, root, generation, entry)
-}
-
 pub(crate) fn upsert_at<B: StorageBackend>(
     backend: &mut B,
     page_store: &mut PageStore,
@@ -171,16 +161,6 @@ pub(crate) fn upsert_at<B: StorageBackend>(
             )
         }
     }
-}
-
-pub(crate) fn remove<B: StorageBackend>(
-    backend: &mut B,
-    page_store: &mut PageStore,
-    root: u64,
-    generation: u64,
-    name: &str,
-) -> Result<u64> {
-    remove_at(backend, page_store, root, generation, name)
 }
 
 pub(crate) fn remove_at<B: StorageBackend>(
@@ -1124,7 +1104,7 @@ mod tests {
     #[test]
     fn mutations_replace_case_insensitively_and_preserve_noops() {
         let (mut backend, mut store) = store();
-        let root = upsert(&mut backend, &mut store, 0, GENERATION, entry("Alpha", 4)).unwrap();
+        let root = upsert_at(&mut backend, &mut store, 0, GENERATION, entry("Alpha", 4)).unwrap();
         assert_ne!(root, 0);
         assert_eq!(
             lookup(&mut backend, &store, root, "alpha")
@@ -1137,7 +1117,7 @@ mod tests {
 
         let before = store.next_offset();
         assert_eq!(
-            upsert(
+            upsert_at(
                 &mut backend,
                 &mut store,
                 root,
@@ -1149,12 +1129,12 @@ mod tests {
         );
         assert_eq!(store.next_offset(), before);
         assert_eq!(
-            remove(&mut backend, &mut store, root, GENERATION, "missing").unwrap(),
+            remove_at(&mut backend, &mut store, root, GENERATION, "missing").unwrap(),
             root
         );
         assert_eq!(store.next_offset(), before);
 
-        let replaced = upsert(
+        let replaced = upsert_at(
             &mut backend,
             &mut store,
             root,
@@ -1167,7 +1147,7 @@ mod tests {
             .unwrap();
         assert_eq!(current.name.as_str(), "aLPHa");
         assert_eq!(current.modified_at, 9);
-        let empty = remove(&mut backend, &mut store, replaced, GENERATION, "alpha").unwrap();
+        let empty = remove_at(&mut backend, &mut store, replaced, GENERATION, "alpha").unwrap();
         assert_ne!(empty, 0);
         assert!(
             lookup(&mut backend, &store, empty, "alpha")
@@ -1183,7 +1163,7 @@ mod tests {
         // Long keys keep internal fanout small, exercising multiple internal levels too.
         for index in 0..36 {
             let key = format!("{:03}-{}", index, "x".repeat(700));
-            root = upsert(
+            root = upsert_at(
                 &mut backend,
                 &mut store,
                 root,
@@ -1207,13 +1187,13 @@ mod tests {
 
         for index in 0..35 {
             let key = format!("{:03}-{}", index, "x".repeat(700));
-            root = remove(&mut backend, &mut store, root, GENERATION, &key).unwrap();
+            root = remove_at(&mut backend, &mut store, root, GENERATION, &key).unwrap();
         }
         assert_eq!(
             scan_prefix(&mut backend, &store, root, "").unwrap().len(),
             1
         );
-        root = remove(
+        root = remove_at(
             &mut backend,
             &mut store,
             root,
@@ -1243,7 +1223,7 @@ mod tests {
             if state & 3 == 0 {
                 let before = root;
                 let before_offset = store.next_offset();
-                root = remove(
+                root = remove_at(
                     &mut backend,
                     &mut store,
                     root,
@@ -1266,7 +1246,7 @@ mod tests {
                 });
                 let before_offset = store.next_offset();
                 let old_root = root;
-                root = upsert(&mut backend, &mut store, root, GENERATION, value).unwrap();
+                root = upsert_at(&mut backend, &mut store, root, GENERATION, value).unwrap();
                 expected.insert(
                     key_norm,
                     (key.clone(), step, crate::DATA_START, key.len() as u64),
@@ -1388,7 +1368,7 @@ mod tests {
         let mut root = 0;
         for index in 0..24 {
             let key = format!("{index:03}-{}", "x".repeat(300));
-            root = upsert(
+            root = upsert_at(
                 &mut backend,
                 &mut store,
                 root,
@@ -1403,7 +1383,7 @@ mod tests {
         let old_root = root;
         let before = store.next_offset();
 
-        root = upsert(
+        root = upsert_at(
             &mut backend,
             &mut store,
             root,
@@ -1450,7 +1430,7 @@ mod tests {
         let mut root = 0;
         for index in 0..30 {
             let key = format!("{index:03}-{}", "x".repeat(300));
-            root = upsert(
+            root = upsert_at(
                 &mut backend,
                 &mut store,
                 root,
@@ -1460,7 +1440,7 @@ mod tests {
             .unwrap();
         }
         let new_min = format!("000-{}", "0".repeat(300));
-        root = upsert(
+        root = upsert_at(
             &mut backend,
             &mut store,
             root,
@@ -1480,14 +1460,14 @@ mod tests {
             assert!(lookup(&mut backend, &store, root, &key).unwrap().is_some());
         }
 
-        root = remove(&mut backend, &mut store, root, GENERATION, &new_min).unwrap();
+        root = remove_at(&mut backend, &mut store, root, GENERATION, &new_min).unwrap();
         assert!(
             lookup(&mut backend, &store, root, &new_min)
                 .unwrap()
                 .is_none()
         );
         let first = format!("000-{}", "x".repeat(300));
-        root = remove(&mut backend, &mut store, root, GENERATION, &first).unwrap();
+        root = remove_at(&mut backend, &mut store, root, GENERATION, &first).unwrap();
         assert!(
             lookup(&mut backend, &store, root, &first)
                 .unwrap()
@@ -1513,7 +1493,7 @@ mod tests {
         let mut expected = BTreeMap::new();
         for index in 0..20 {
             let name = format!("Key-{index:02}");
-            root = upsert(
+            root = upsert_at(
                 &mut backend,
                 &mut store,
                 root,
@@ -1525,12 +1505,12 @@ mod tests {
         }
         for index in (0..20).step_by(2) {
             let name = format!("Key-{index:02}");
-            root = remove(&mut backend, &mut store, root, GENERATION, &name).unwrap();
+            root = remove_at(&mut backend, &mut store, root, GENERATION, &name).unwrap();
             expected.remove(&name.to_lowercase());
         }
         for index in (1..20).step_by(4) {
             let name = format!("Key-{index:02}");
-            root = upsert(
+            root = upsert_at(
                 &mut backend,
                 &mut store,
                 root,

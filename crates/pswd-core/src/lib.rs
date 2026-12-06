@@ -9,11 +9,10 @@ mod data;
 mod header;
 mod page;
 mod pass_name;
-#[allow(dead_code)]
 mod tree;
 
 use crate::{commit::CommitRecord, header::Header};
-pub use backend::{MemBackend, StorageBackend};
+pub use backend::StorageBackend;
 pub use commit::CommitSlot;
 pub use page::{DATA_START, MAX_PLAINTEXT, PAGE_SIZE, PageKind, PageStore};
 pub use pass_name::PassName;
