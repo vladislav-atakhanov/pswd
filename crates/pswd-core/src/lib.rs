@@ -199,10 +199,10 @@ impl<B: StorageBackend> Storage<B> {
         self.commit_root(new_root)
     }
 
-    pub fn min(&mut self) -> Result<(PassName, Duration)> {
+    pub fn oldest(&mut self) -> Result<(PassName, Duration)> {
         let root = self.root();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-        tree::min(&mut self.backend, &page_store, root)?
+        tree::oldest(&mut self.backend, &page_store, root)?
             .map(|entry| {
                 (
                     entry.name,
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(storage.root(), 0);
         assert_eq!(storage.generation(), 0);
         assert!(storage.search("").unwrap().is_empty());
-        assert_eq!(storage.min().unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(storage.oldest().unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -543,7 +543,7 @@ mod tests {
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["Beta", "betamax"]);
-        let (name, at) = storage.min().unwrap();
+        let (name, at) = storage.oldest().unwrap();
         assert_eq!(name.as_str(), "alpha");
         assert_eq!(at, Duration::from_secs(60));
     }

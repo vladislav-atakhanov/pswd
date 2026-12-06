@@ -764,7 +764,7 @@ pub(crate) fn live_bytes<B: StorageBackend>(
         .saturating_add(pages))
 }
 
-pub(crate) fn min<B: StorageBackend>(
+pub(crate) fn oldest<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
     root: u64,
@@ -1130,7 +1130,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["Beta", "Betamax"]);
         assert_eq!(
-            min(&mut backend, &store, root)
+            oldest(&mut backend, &store, root)
                 .unwrap()
                 .unwrap()
                 .name
@@ -1244,7 +1244,7 @@ mod tests {
             scan_prefix(&mut backend, &store, root, "").unwrap().len(),
             0
         );
-        assert!(min(&mut backend, &store, root).unwrap().is_none());
+        assert!(oldest(&mut backend, &store, root).unwrap().is_none());
     }
 
     #[test]
@@ -1314,7 +1314,7 @@ mod tests {
                 expected.keys().map(String::as_str).collect::<Vec<_>>()
             );
             assert_eq!(
-                min(&mut backend, &store, root)
+                oldest(&mut backend, &store, root)
                     .unwrap()
                     .map(|entry| entry.modified_at),
                 expected.values().map(|entry| entry.1).min()
