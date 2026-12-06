@@ -44,8 +44,12 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         let mut old = Storage::open(old_file, &old_master)?;
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
-        let mut new = Storage::init(create_private_new(&tmp)?, &new_master)?;
-        if let Err(e) = copy_all(&mut old, &mut new) {
+        let new_file = create_private_new(&tmp)?;
+        let result = (|| {
+            let mut new = Storage::init(new_file, &new_master)?;
+            copy_all(&mut old, &mut new)
+        })();
+        if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
@@ -61,7 +65,13 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         );
         let master = get_master_password(&msg, "Repeat password: ")?;
         let _lock = lock_storage(storage_path)?;
-        let _storage = Storage::init(create_private_new(storage_path.as_ref())?, &master)?;
+        let file = create_private_new(storage_path.as_ref())?;
+        let storage = Storage::init(file, &master);
+        if let Err(e) = storage {
+            let _ = std::fs::remove_file(storage_path.as_ref());
+            return Err(e);
+        }
+        let _storage = storage?;
         sync_parent_directory(storage_path.as_ref())?;
         println!("New storage initialized at {}", colors::path(storage_path))
     };

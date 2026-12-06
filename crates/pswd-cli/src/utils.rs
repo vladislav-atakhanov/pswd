@@ -35,6 +35,26 @@ pub fn lock_storage_shared(path: &StoragePath) -> io::Result<File> {
     lock_storage_with(path, true)
 }
 
+const ENTRY_SUFFIX: &str = ".txt";
+
+fn without_entry_suffix(name: &str) -> &str {
+    name.get(name.len().saturating_sub(ENTRY_SUFFIX.len())..)
+        .filter(|suffix| suffix.eq_ignore_ascii_case(ENTRY_SUFFIX))
+        .map_or(name, |_| &name[..name.len() - ENTRY_SUFFIX.len()])
+}
+
+pub fn storage_name(name: &str) -> String {
+    format!("{}{ENTRY_SUFFIX}", without_entry_suffix(name))
+}
+
+pub fn display_name(name: &str) -> &str {
+    without_entry_suffix(name)
+}
+
+pub fn is_storage_name(name: &str) -> bool {
+    without_entry_suffix(name).len() != name.len()
+}
+
 pub fn storage_password(path: &StoragePath) -> io::Result<Password> {
     prompt_password(format!("Password for {}: ", colors::path(path)))
 }
@@ -228,5 +248,24 @@ mod tests {
         let path: StoragePath = StoragePath::default().to_string().parse().unwrap();
         assert_eq!(path.as_ref(), StoragePath::default().as_ref());
         assert!(path.as_ref().is_absolute());
+    }
+
+    #[test]
+    fn entry_names_round_trip_through_txt_suffix() {
+        for (input, stored, shown) in [
+            ("some", "some.txt", "some"),
+            ("some.txt", "some.txt", "some"),
+            ("Some.TXT", "Some.txt", "Some"),
+            ("some.md", "some.md.txt", "some.md"),
+            ("a.txt.txt", "a.txt.txt", "a.txt"),
+            ("файл", "файл.txt", "файл"),
+        ] {
+            assert_eq!(storage_name(input), stored);
+            assert_eq!(display_name(stored), shown);
+            assert_eq!(storage_name(&storage_name(input)), stored);
+        }
+        assert!(is_storage_name("some.txt"));
+        assert!(is_storage_name("some.TXT"));
+        assert!(!is_storage_name("some"));
     }
 }

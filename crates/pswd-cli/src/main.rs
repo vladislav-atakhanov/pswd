@@ -14,11 +14,14 @@ use std::{
 use args::PswdArgs;
 use clap::Parser;
 use pswd_core::{PassName, Password};
-use utils::{lock_storage, lock_storage_shared, open, open_write, storage_password};
+use utils::{
+    display_name, is_storage_name, lock_storage, lock_storage_shared, open, open_write,
+    storage_name, storage_password,
+};
 
 fn main() {
     if let Err(e) = run() {
-        println!("Error: {e}");
+        eprintln!("Error: {e}");
         std::process::exit(1)
     }
 }
@@ -34,10 +37,14 @@ fn run() -> Result<()> {
             let _lock = lock_storage_shared(&args.path)?;
             let mut storage = open(&args.path, &master)?;
             let target = target.unwrap_or_default();
-            let names = storage.search(&target)?;
+            let names: Vec<_> = storage
+                .search(&target)?
+                .into_iter()
+                .filter(|(name, _)| is_storage_name(name.as_str()))
+                .collect();
             let count = names.len();
             for (name, _) in &names {
-                println!("{}", name.as_str());
+                println!("{}", display_name(name.as_str()));
             }
             if count > 0 {
                 return Ok(());
@@ -45,10 +52,12 @@ fn run() -> Result<()> {
             Err(Error::other(if target.is_empty() {
                 "Storage is empty".into()
             } else {
-                format!("{target:?} not found")
+                format!("{:?} not found", display_name(&target))
             }))
         }
         Move { old, new, force } => {
+            let old = storage_name(&old);
+            let new = storage_name(&new);
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
@@ -58,13 +67,14 @@ fn run() -> Result<()> {
             {
                 return Err(Error::new(
                     ErrorKind::AlreadyExists,
-                    format!("{} already exists", new),
+                    format!("{} already exists", display_name(&new)),
                 ));
             }
             storage.rename(&old, &new)?;
             Ok(())
         }
         Remove { name, force } => {
+            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
@@ -78,6 +88,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Show { name, clip } => {
+            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;
             let mut storage = open(&args.path, &master)?;
@@ -93,7 +104,7 @@ fn run() -> Result<()> {
                     }
                 }
                 trim_line_ending(&mut content);
-                clipboard::copy(&name, &content, args.timeout)
+                clipboard::copy(display_name(&name), &content, args.timeout)
             } else {
                 let mut stdout = io::stdout().lock();
                 let mut reader = colors::data_from(reader);
@@ -108,12 +119,13 @@ fn run() -> Result<()> {
             clip,
             force,
         } => {
+            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             let exists = storage.exists(&name)?;
             if !force && exists {
-                return already_exists(&name);
+                return already_exists(display_name(&name));
             }
             let password = generate::generate_password(length, true, !no_symbols)?;
             let now = SystemTime::now()
@@ -126,11 +138,11 @@ fn run() -> Result<()> {
                 storage.insert(&name, &mut password.as_bytes(), now)?;
             }
             if clip {
-                clipboard::copy(&name, &password, args.timeout)
+                clipboard::copy(display_name(&name), &password, args.timeout)
             } else {
                 println!(
                     "The generated password for {} is: {}",
-                    colors::password(&name),
+                    colors::password(display_name(&name)),
                     colors::data(&password)
                 );
                 Ok(())
@@ -141,12 +153,13 @@ fn run() -> Result<()> {
             multiline,
             force,
         } => {
+            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            let content = read_insert_content(&name, multiline)?;
+            let content = read_insert_content(display_name(&name), multiline)?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             if !force && storage.exists(&name)? {
-                return already_exists(&name);
+                return already_exists(display_name(&name));
             }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
