@@ -53,6 +53,7 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        drop(old);
         if let Err(e) = std::fs::rename(&tmp, storage_path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);

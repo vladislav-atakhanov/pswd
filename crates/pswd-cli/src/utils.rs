@@ -89,12 +89,18 @@ pub fn create_private_new(path: &Path) -> io::Result<File> {
     }
 }
 
+#[cfg(unix)]
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub fn sync_parent_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
