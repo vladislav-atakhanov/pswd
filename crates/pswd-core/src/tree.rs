@@ -642,20 +642,58 @@ pub(crate) fn scan_prefix<B: StorageBackend>(
     let prefix = query.to_lowercase();
     let mut results = Vec::new();
     let mut seen = HashSet::new();
-    let mut previous = None;
-    walk_entries(
+    walk_prefix(
         backend,
         page_store,
         root,
+        &prefix,
         &mut seen,
-        &mut previous,
-        &mut |entry| {
-            if entry.name.normalized().starts_with(&prefix) {
-                results.push(entry.clone());
-            }
-        },
+        &mut |entry| results.push(entry.clone()),
     )?;
     Ok(results)
+}
+
+/// Starts at the child that can contain `prefix`, then visits later keys only
+/// until the sorted keys can no longer match it.
+fn walk_prefix<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &PageStore,
+    offset: u64,
+    prefix: &str,
+    seen: &mut HashSet<u64>,
+    visit: &mut dyn FnMut(&TreeEntry),
+) -> Result<bool> {
+    if offset == 0 {
+        return Ok(true);
+    }
+    if !seen.insert(offset) {
+        return Err(invalid_node());
+    }
+    match read_node(backend, page_store, offset)? {
+        Node::Leaf(leaf) => {
+            for entry in &leaf.entries {
+                let key = entry.name.normalized();
+                if key < prefix {
+                    continue;
+                }
+                if !key.starts_with(prefix) {
+                    return Ok(false);
+                }
+                visit(entry);
+            }
+        }
+        Node::Internal(node) => {
+            let start = node
+                .separators
+                .partition_point(|separator| separator.as_str() <= prefix);
+            for child in &node.children[start..] {
+                if !walk_prefix(backend, page_store, *child, prefix, seen, visit)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Walks leaves in key order through the tree (not the leaf links), validating
