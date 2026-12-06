@@ -13,7 +13,7 @@ use std::{
 
 use args::PswdArgs;
 use clap::Parser;
-use pswd_core::{PassName, Password, Storage};
+use pswd_core::{PassName, Password};
 use utils::{lock_storage, lock_storage_shared, open, storage_password};
 
 fn main() {
@@ -62,7 +62,6 @@ fn run() -> Result<()> {
                 ));
             }
             storage.rename(&old, &new)?;
-            warn_if_compaction_recommended(&mut storage, &args.path);
             Ok(())
         }
         Remove { name, force } => {
@@ -76,7 +75,6 @@ fn run() -> Result<()> {
                     Err(e)
                 }
             })?;
-            warn_if_compaction_recommended(&mut storage, &args.path);
             Ok(())
         }
         Show { name, clip } => {
@@ -127,7 +125,6 @@ fn run() -> Result<()> {
             } else {
                 storage.insert(&name, &mut password.as_bytes(), now)?;
             }
-            warn_if_compaction_recommended(&mut storage, &args.path);
             if clip {
                 clipboard::copy(&name, &password, args.timeout)
             } else {
@@ -141,15 +138,11 @@ fn run() -> Result<()> {
         }
         Insert {
             name,
-            content,
             multiline,
             force,
         } => {
             let master = storage_password(&args.path)?;
-            let content = match content {
-                Some(content) => content,
-                None => read_insert_content(&name, multiline)?,
-            };
+            let content = read_insert_content(&name, multiline)?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path, &master)?;
             if !force && storage.exists(&name)? {
@@ -159,58 +152,17 @@ fn run() -> Result<()> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(Error::other)?;
             storage.insert(&name, &mut content.as_bytes(), now)?;
-            warn_if_compaction_recommended(&mut storage, &args.path);
             Ok(())
         }
         Info => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
+            let _storage = open(&args.path, &master)?;
             let file_size = std::fs::metadata(args.path.as_ref())?.len();
-            let live = storage.live_bytes()?;
-            let garbage = file_size.saturating_sub(live);
-            let garbage_pct = if file_size == 0 {
-                0
-            } else {
-                garbage.saturating_mul(100) / file_size
-            };
-            println!(
-                "File: {file_size} bytes, live: {live} bytes, garbage: {garbage} bytes ({garbage_pct}%)"
-            );
+            println!("File: {file_size} bytes");
             Ok(())
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
-    }
-}
-
-fn warn_if_compaction_recommended(storage: &mut Storage<std::fs::File>, path: &utils::StoragePath) {
-    let Ok(file_size) = std::fs::metadata(path.as_ref()).map(|metadata| metadata.len()) else {
-        return;
-    };
-    let Ok(live_size) = storage.live_bytes() else {
-        return;
-    };
-    if should_recommend_compaction(file_size, live_size) {
-        eprintln!("Storage has substantial obsolete data; run `pswd compact` to reclaim space.");
-    }
-}
-
-fn should_recommend_compaction(file_size: u64, live_size: u64) -> bool {
-    let garbage = file_size.saturating_sub(live_size);
-    garbage >= 64 * 1024 && garbage >= live_size
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_recommend_compaction;
-
-    #[test]
-    fn recommends_only_when_garbage_is_at_least_64_kib_and_half_the_file() {
-        assert!(!should_recommend_compaction(128 * 1024, 64 * 1024 + 1));
-        assert!(should_recommend_compaction(128 * 1024, 64 * 1024));
-        assert!(should_recommend_compaction(128 * 1024, 64 * 1024 - 1));
-        assert!(!should_recommend_compaction(64 * 1024 - 1, 0));
-        assert!(should_recommend_compaction(128 * 1024 + 1, 64 * 1024));
     }
 }
 

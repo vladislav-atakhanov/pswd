@@ -3,7 +3,6 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use clap::{Parser, Subcommand};
 
 use crate::utils::StoragePath;
-use pswd_core::Password;
 
 #[derive(Debug, Parser)]
 pub(crate) struct PswdArgs {
@@ -56,11 +55,10 @@ pub(crate) enum Commands {
         force: bool,
     },
 
-    /// Insert new password.
+    /// Insert a new password from a hidden prompt or stdin.
     #[command(alias = "add")]
     Insert {
         name: String,
-        content: Option<Password>,
 
         /// Read multi-line contents until EOF.
         #[arg(short, long, alias = "multi-line")]
