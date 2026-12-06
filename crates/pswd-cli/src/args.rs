@@ -33,11 +33,8 @@ pub(crate) enum Commands {
         clip: Option<NonZeroUsize>,
     },
 
-    /// Initialize new password storage with master password, also reencrypt exists.
-    Init {
-        storage: Option<StoragePath>,
-        master: Option<Password>,
-    },
+    /// Initialize new password storage, or re-encrypt an existing one with a new master password.
+    Init { storage: Option<StoragePath> },
 
     /// Generate a new password of pass-length.
     /// Replace only the first line of an existing file with a new password.

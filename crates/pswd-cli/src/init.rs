@@ -11,13 +11,7 @@ use crate::{
     utils::{StoragePath, create_private_new, prompt_password},
 };
 
-fn get_master_password(master: Option<Password>, r: &str, p: &str) -> Result<Password> {
-    if let Some(password) = master
-        && !password.is_empty()
-    {
-        return Ok(password);
-    }
-
+fn get_master_password(r: &str, p: &str) -> Result<Password> {
     let password = prompt_password(r)?;
 
     if password.is_empty() {
@@ -33,7 +27,7 @@ fn get_master_password(master: Option<Password>, r: &str, p: &str) -> Result<Pas
     Ok(password)
 }
 
-pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<()> {
+pub fn init(storage_path: &StoragePath) -> Result<()> {
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;
@@ -43,7 +37,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
             .open(storage_path.as_ref())?;
         let mut old = Storage::open(old_file, &old_master)?;
         let msg = format!("New password for {}: ", colors::path(storage_path));
-        let new_master = get_master_password(new_master, &msg, "Repeat new password: ")?;
+        let new_master = get_master_password(&msg, "Repeat new password: ")?;
 
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
@@ -61,7 +55,7 @@ pub fn init(storage_path: &StoragePath, new_master: Option<Password>) -> Result<
             "Password for new storage at {}: ",
             colors::path(storage_path)
         );
-        let master = get_master_password(new_master, &msg, "Repeat password: ")?;
+        let master = get_master_password(&msg, "Repeat password: ")?;
         let _storage = Storage::init(create_private_new(storage_path.as_ref())?, &master)?;
         println!("New storage initialized at {}", colors::path(storage_path))
     };
