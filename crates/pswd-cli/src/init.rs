@@ -62,6 +62,7 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         let master = get_master_password(&msg, "Repeat password: ")?;
         let _lock = lock_storage(storage_path)?;
         let _storage = Storage::init(create_private_new(storage_path.as_ref())?, &master)?;
+        sync_parent_directory(storage_path.as_ref())?;
         println!("New storage initialized at {}", colors::path(storage_path))
     };
     Ok(())
