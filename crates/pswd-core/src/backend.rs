@@ -14,6 +14,11 @@ pub trait StorageBackend: Read + Write + Seek {
 
     /// Returns the current length of the underlying container in bytes.
     fn len(&self) -> Result<u64>;
+
+    /// Returns whether the underlying container is empty.
+    fn is_empty(&self) -> Result<bool> {
+        self.len().map(|len| len == 0)
+    }
 }
 
 impl StorageBackend for File {

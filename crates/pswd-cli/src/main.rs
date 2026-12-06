@@ -100,7 +100,7 @@ fn run() -> Result<()> {
                 for _ in 0..line.get() {
                     content.clear();
                     if buf_reader.read_line(&mut content)? == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "File to small"));
+                        return Err(Error::new(ErrorKind::UnexpectedEof, "File too small"));
                     }
                 }
                 trim_line_ending(&mut content);

@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use getrandom::fill;
 use pswd_core::Password;
 
@@ -21,7 +23,7 @@ fn random_index(max: usize) -> Result<usize, getrandom::Error> {
 }
 
 pub fn generate_password(
-    length: usize,
+    length: NonZeroUsize,
     numbers: bool,
     symbols: bool,
 ) -> Result<Password, getrandom::Error> {
@@ -38,9 +40,9 @@ pub fn generate_password(
         (false, false) => &[10],
     };
 
-    let mut password = Password::from(String::with_capacity(length));
+    let mut password = Password::from(String::with_capacity(length.get()));
 
-    for _ in 0..length {
+    for _ in 0..length.get() {
         let set_index = random_index(weights.iter().sum())?;
 
         let mut index = set_index;

@@ -5,7 +5,7 @@
 //! the operation or the fully committed state after it.
 
 use std::{
-    io::{Cursor, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write},
+    io::{Cursor, Error, Read, Result, Seek, SeekFrom, Write},
     sync::OnceLock,
     time::Duration,
 };
@@ -58,7 +58,7 @@ impl Write for FaultBackend {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.writes += 1;
         if self.fail_write == Some(self.writes) {
-            return Err(Error::new(ErrorKind::Other, "injected write failure"));
+            return Err(Error::other("injected write failure"));
         }
         self.inner.write(buf)
     }
@@ -78,7 +78,7 @@ impl StorageBackend for FaultBackend {
     fn sync(&mut self) -> Result<()> {
         self.syncs += 1;
         if self.fail_sync == Some(self.syncs) {
-            return Err(Error::new(ErrorKind::Other, "injected sync failure"));
+            return Err(Error::other("injected sync failure"));
         }
         self.inner.sync()
     }

@@ -57,6 +57,7 @@ mod tests {
     use std::{
         fs::File,
         io::{ErrorKind, Read},
+        path::Path,
     };
 
     const MASTER: &str = "master";
@@ -69,18 +70,18 @@ mod tests {
         std::env::temp_dir().join(format!("pswd-compact-test-{}-{}", std::process::id(), name))
     }
 
-    fn tmp_path(path: &PathBuf) -> PathBuf {
-        let mut tmp = path.clone();
+    fn tmp_path(path: &Path) -> PathBuf {
+        let mut tmp = path.to_owned();
         tmp.as_mut_os_string().push(".new");
         tmp
     }
 
-    fn clean(path: &PathBuf) {
+    fn clean(path: &Path) {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(tmp_path(path));
     }
 
-    fn insert_garbage(path: &PathBuf, master: &str) {
+    fn insert_garbage(path: &Path, master: &str) {
         let mut storage = Storage::init(File::create_new(path).unwrap(), master).unwrap();
         for i in 0..8 {
             let content = vec![i as u8; 128];

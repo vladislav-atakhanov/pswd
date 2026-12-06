@@ -1244,7 +1244,7 @@ mod tests {
             scan_prefix(&mut backend, &store, root, "").unwrap().len(),
             0
         );
-        assert_eq!(min(&mut backend, &store, root).unwrap().is_none(), true);
+        assert!(min(&mut backend, &store, root).unwrap().is_none());
     }
 
     #[test]

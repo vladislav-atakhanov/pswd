@@ -13,6 +13,6 @@ dirs = "7.0.0"
 rpassword = "7.5.5"
 pswd-core = { path = "../pswd-core" }
 arboard = "3.7.0"
-sha2 = "0.11.3"
+sha2 = { workspace = true }
 getrandom = { workspace = true }
 colored = "3.1.1"

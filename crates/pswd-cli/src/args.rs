@@ -41,8 +41,8 @@ pub(crate) enum Commands {
     Generate {
         name: String,
 
-        #[arg(default_value_t = 24)]
-        length: usize,
+        #[arg(default_value = "24")]
+        length: NonZeroUsize,
 
         #[arg(short, long)]
         no_symbols: bool,
@@ -104,4 +104,15 @@ pub(crate) enum Commands {
         #[arg(long)]
         time: NonZeroU64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PswdArgs;
+    use clap::Parser;
+
+    #[test]
+    fn generate_rejects_zero_length() {
+        assert!(PswdArgs::try_parse_from(["pswd", "gen", "name", "0"]).is_err());
+    }
 }
