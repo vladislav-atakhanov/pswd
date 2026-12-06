@@ -170,9 +170,12 @@ fn run() -> Result<()> {
         Info => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;
-            let _storage = open(&args.path, &master)?;
+            let mut storage = open(&args.path, &master)?;
             let file_size = std::fs::metadata(args.path.as_ref())?.len();
-            println!("File: {file_size} bytes");
+            let live = storage.live_bytes()?;
+            let garbage = file_size - live;
+            let percent = (garbage as u128 * 100 / file_size as u128) as u64;
+            println!("Garbage: {garbage} / {file_size} ({percent}%)");
             Ok(())
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
