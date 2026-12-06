@@ -22,7 +22,8 @@ const KDF_LEN: usize = 12;
 const MEMORY_COST_MAX: u32 = 1024 * 1024; // 1 GiB, in KiB
 const TIME_COST_MAX: u32 = 10;
 const PARALLELISM_MAX: u32 = 16;
-const VAULT_KEY_AAD_LEN: usize = PSWD_MAGIC.len() + 1 + SALT_LEN + KDF_LEN + NONCE_LEN;
+const VAULT_KEY_AAD_LEN: usize =
+    PSWD_MAGIC.len() + 1 + RESERVED_LEN + SALT_LEN + KDF_LEN + NONCE_LEN;
 
 pub struct Header {
     pub version: u8,
@@ -80,6 +81,7 @@ impl Header {
         let vault_key = decrypt_vault_key(
             master_password,
             version,
+            &reserved,
             &salt,
             &kdf_parameters,
             &nonce,
@@ -108,6 +110,7 @@ impl Header {
         let ciphertext = encrypt_vault_key(
             master_password,
             self.version,
+            &self.reserved,
             &salt,
             &self.kdf_parameters,
             &nonce,
@@ -207,24 +210,35 @@ fn derive_key(
 
 fn vault_key_aad(
     version: u8,
+    reserved: &[u8; RESERVED_LEN],
     salt: &[u8; SALT_LEN],
     kdf_parameters: &KdfParameters,
     nonce: &[u8; NONCE_LEN],
 ) -> [u8; VAULT_KEY_AAD_LEN] {
     let mut aad = [0u8; VAULT_KEY_AAD_LEN];
-    aad[..PSWD_MAGIC.len()].copy_from_slice(&PSWD_MAGIC);
-    aad[8] = version;
-    aad[9..9 + SALT_LEN].copy_from_slice(salt);
-    aad[25..29].copy_from_slice(&kdf_parameters.memory_cost.to_le_bytes());
-    aad[29..33].copy_from_slice(&kdf_parameters.time_cost.to_le_bytes());
-    aad[33..37].copy_from_slice(&kdf_parameters.parallelism.to_le_bytes());
-    aad[37..37 + NONCE_LEN].copy_from_slice(nonce);
+    let mut offset = 0;
+    aad[offset..offset + PSWD_MAGIC.len()].copy_from_slice(&PSWD_MAGIC);
+    offset += PSWD_MAGIC.len();
+    aad[offset] = version;
+    offset += 1;
+    aad[offset..offset + RESERVED_LEN].copy_from_slice(reserved);
+    offset += RESERVED_LEN;
+    aad[offset..offset + SALT_LEN].copy_from_slice(salt);
+    offset += SALT_LEN;
+    aad[offset..offset + 4].copy_from_slice(&kdf_parameters.memory_cost.to_le_bytes());
+    offset += 4;
+    aad[offset..offset + 4].copy_from_slice(&kdf_parameters.time_cost.to_le_bytes());
+    offset += 4;
+    aad[offset..offset + 4].copy_from_slice(&kdf_parameters.parallelism.to_le_bytes());
+    offset += 4;
+    aad[offset..offset + NONCE_LEN].copy_from_slice(nonce);
     aad
 }
 
 fn encrypt_vault_key(
     master_password: &str,
     version: u8,
+    reserved: &[u8; RESERVED_LEN],
     salt: &[u8; SALT_LEN],
     kdf_parameters: &KdfParameters,
     nonce: &[u8; NONCE_LEN],
@@ -232,7 +246,7 @@ fn encrypt_vault_key(
 ) -> Result<[u8; ENCRYPTED_VAULT_KEY_LEN]> {
     let derived_key = derive_key(master_password, salt, kdf_parameters)?;
     let cipher = XChaCha20Poly1305::new(derived_key.as_ref().into());
-    let aad = vault_key_aad(version, salt, kdf_parameters, nonce);
+    let aad = vault_key_aad(version, reserved, salt, kdf_parameters, nonce);
     let nonce = XNonce::from_slice(nonce);
 
     let ciphertext = cipher
@@ -253,6 +267,7 @@ fn encrypt_vault_key(
 fn decrypt_vault_key(
     master_password: &str,
     version: u8,
+    reserved: &[u8; RESERVED_LEN],
     salt: &[u8; SALT_LEN],
     kdf_parameters: &KdfParameters,
     nonce: &[u8; NONCE_LEN],
@@ -260,7 +275,7 @@ fn decrypt_vault_key(
 ) -> Result<Zeroizing<[u8; VAULT_KEY_LEN]>> {
     let derived_key = derive_key(master_password, salt, kdf_parameters)?;
     let cipher = XChaCha20Poly1305::new(derived_key.as_ref().into());
-    let aad = vault_key_aad(version, salt, kdf_parameters, nonce);
+    let aad = vault_key_aad(version, reserved, salt, kdf_parameters, nonce);
     let nonce = XNonce::from_slice(nonce);
 
     let mut plaintext = cipher
@@ -309,7 +324,7 @@ mod tests {
         let mut buf = Vec::new();
         header.write_all(&mut buf, "master").unwrap();
 
-        for offset in [28, 44, 56] {
+        for offset in [8, 9, 28, 44, 56] {
             let mut tampered = buf.clone();
             tampered[offset] ^= 1;
             let error = Header::read_from(&mut Cursor::new(tampered), "master")
