@@ -40,6 +40,10 @@ pub fn storage_password(path: &StoragePath) -> io::Result<Password> {
 }
 
 pub fn open(path: &StoragePath, master: &Password) -> io::Result<Storage<File>> {
+    Storage::open(File::open(path.as_ref())?, master)
+}
+
+pub fn open_write(path: &StoragePath, master: &Password) -> io::Result<Storage<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

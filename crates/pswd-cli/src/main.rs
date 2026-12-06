@@ -14,7 +14,7 @@ use std::{
 use args::PswdArgs;
 use clap::Parser;
 use pswd_core::{PassName, Password};
-use utils::{lock_storage, lock_storage_shared, open, storage_password};
+use utils::{lock_storage, lock_storage_shared, open, open_write, storage_password};
 
 fn main() {
     if let Err(e) = run() {
@@ -51,7 +51,7 @@ fn run() -> Result<()> {
         Move { old, new, force } => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
+            let mut storage = open_write(&args.path, &master)?;
             if !force
                 && PassName::new(new.as_str()) != PassName::new(old.as_str())
                 && storage.exists(&new)?
@@ -67,7 +67,7 @@ fn run() -> Result<()> {
         Remove { name, force } => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
+            let mut storage = open_write(&args.path, &master)?;
             storage.remove(&name).or_else(|e| {
                 if force && e.kind() == ErrorKind::NotFound {
                     Ok(())
@@ -110,7 +110,7 @@ fn run() -> Result<()> {
         } => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
+            let mut storage = open_write(&args.path, &master)?;
             let exists = storage.exists(&name)?;
             if !force && exists {
                 return already_exists(&name);
@@ -144,7 +144,7 @@ fn run() -> Result<()> {
             let master = storage_password(&args.path)?;
             let content = read_insert_content(&name, multiline)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
+            let mut storage = open_write(&args.path, &master)?;
             if !force && storage.exists(&name)? {
                 return already_exists(&name);
             }
