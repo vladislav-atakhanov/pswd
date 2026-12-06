@@ -8,7 +8,7 @@ use pswd_core::{Password, Storage};
 
 use crate::colors;
 
-pub fn lock_storage(path: &StoragePath) -> io::Result<File> {
+fn lock_storage_with(path: &StoragePath, shared: bool) -> io::Result<File> {
     let mut lock_path = path.as_ref().as_os_str().to_owned();
     lock_path.push(".lock");
     let mut options = OpenOptions::new();
@@ -19,17 +19,32 @@ pub fn lock_storage(path: &StoragePath) -> io::Result<File> {
         options.mode(0o600);
     }
     let file = options.open(lock_path)?;
-    file.lock()?;
+    if shared {
+        file.lock_shared()?;
+    } else {
+        file.lock()?;
+    }
     Ok(file)
 }
 
-pub fn open(path: &StoragePath) -> io::Result<Storage<File>> {
-    let master = prompt_password(format!("Password for {}: ", colors::path(path)))?;
+pub fn lock_storage(path: &StoragePath) -> io::Result<File> {
+    lock_storage_with(path, false)
+}
+
+pub fn lock_storage_shared(path: &StoragePath) -> io::Result<File> {
+    lock_storage_with(path, true)
+}
+
+pub fn storage_password(path: &StoragePath) -> io::Result<Password> {
+    prompt_password(format!("Password for {}: ", colors::path(path)))
+}
+
+pub fn open(path: &StoragePath, master: &Password) -> io::Result<Storage<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path.as_ref())?;
-    Storage::open(file, &master)
+    Storage::open(file, master)
 }
 
 /// Creates a new file (failing if it exists) that only the owner can read and
@@ -48,6 +63,14 @@ pub fn create_private_new(path: &Path) -> io::Result<File> {
     {
         File::create_new(path)
     }
+}
+
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
 }
 
 pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
@@ -131,6 +154,32 @@ mod tests {
                 0o600
             );
         }
+        std::fs::remove_file(lock_path).unwrap();
+    }
+
+    #[test]
+    fn shared_locks_coexist_and_block_exclusive_locks() {
+        let path =
+            std::env::temp_dir().join(format!("pswd-shared-lock-test-{}", std::process::id()));
+        let storage_path: StoragePath = path.to_string_lossy().parse().unwrap();
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let _ = std::fs::remove_file(&lock_path);
+
+        let first = lock_storage_shared(&storage_path).unwrap();
+        let second = lock_storage_shared(&storage_path).unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        drop(second);
+        contender.try_lock().unwrap();
+        drop(contender);
         std::fs::remove_file(lock_path).unwrap();
     }
 

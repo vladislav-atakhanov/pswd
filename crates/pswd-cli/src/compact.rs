@@ -1,14 +1,16 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Result,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use pswd_core::{Password, Storage};
 
 use crate::{
     colors,
-    utils::{StoragePath, create_private_new, prompt_password},
+    utils::{
+        StoragePath, create_private_new, lock_storage, prompt_password, sync_parent_directory,
+    },
 };
 
 /// Repacks `storage_path` into a fresh container without the append-only
@@ -36,11 +38,7 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
         return Err(e);
     }
     // Make the rename itself durable, not just the file contents.
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()?;
+    sync_parent_directory(path)?;
 
     println!("Compacted {}", colors::path(storage_path));
     Ok(())
@@ -48,6 +46,7 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
 
 pub fn compact(storage_path: &StoragePath) -> Result<()> {
     let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
+    let _lock = lock_storage(storage_path)?;
     compact_with(storage_path, &master)
 }
 
@@ -55,7 +54,10 @@ pub fn compact(storage_path: &StoragePath) -> Result<()> {
 mod tests {
     use super::*;
     use pswd_core::Storage;
-    use std::io::{ErrorKind, Read};
+    use std::{
+        fs::File,
+        io::{ErrorKind, Read},
+    };
 
     const MASTER: &str = "master";
 

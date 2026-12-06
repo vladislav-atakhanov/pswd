@@ -14,7 +14,7 @@ use std::{
 use args::PswdArgs;
 use clap::Parser;
 use pswd_core::{PassName, Password, Storage};
-use utils::{lock_storage, open};
+use utils::{lock_storage, lock_storage_shared, open, storage_password};
 
 fn main() {
     if let Err(e) = run() {
@@ -27,19 +27,12 @@ fn run() -> Result<()> {
     let args = PswdArgs::parse();
     use args::Commands::*;
     match args.command {
-        Init { storage } => {
-            let path = storage.unwrap_or(args.path);
-            let _lock = lock_storage(&path)?;
-            init::init(&path)
-        }
-        Compact { storage } => {
-            let path = storage.unwrap_or(args.path);
-            let _lock = lock_storage(&path)?;
-            compact::compact(&path)
-        }
+        Init { storage } => init::init(&storage.unwrap_or(args.path)),
+        Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
         List { target } => {
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let master = storage_password(&args.path)?;
+            let _lock = lock_storage_shared(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             let target = target.unwrap_or_default();
             let names = storage.search(&target)?;
             let count = names.len();
@@ -56,8 +49,9 @@ fn run() -> Result<()> {
             }))
         }
         Move { old, new, force } => {
+            let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             if !force
                 && PassName::new(new.as_str()) != PassName::new(old.as_str())
                 && storage.exists(&new)?
@@ -72,8 +66,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Remove { name, force } => {
+            let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             storage.remove(&name).or_else(|e| {
                 if force && e.kind() == ErrorKind::NotFound {
                     Ok(())
@@ -85,8 +80,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Show { name, clip } => {
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let master = storage_password(&args.path)?;
+            let _lock = lock_storage_shared(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             let reader = storage.read(&name)?;
 
             if let Some(line) = clip {
@@ -114,8 +110,9 @@ fn run() -> Result<()> {
             clip,
             force,
         } => {
+            let master = storage_password(&args.path)?;
             let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             let exists = storage.exists(&name)?;
             if !force && exists {
                 return already_exists(&name);
@@ -148,15 +145,16 @@ fn run() -> Result<()> {
             multiline,
             force,
         } => {
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
-            if !force && storage.exists(&name)? {
-                return already_exists(&name);
-            }
+            let master = storage_password(&args.path)?;
             let content = match content {
                 Some(content) => content,
                 None => read_insert_content(&name, multiline)?,
             };
+            let _lock = lock_storage(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
+            if !force && storage.exists(&name)? {
+                return already_exists(&name);
+            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(Error::other)?;
@@ -165,8 +163,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Info => {
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open(&args.path)?;
+            let master = storage_password(&args.path)?;
+            let _lock = lock_storage_shared(&args.path)?;
+            let mut storage = open(&args.path, &master)?;
             let file_size = std::fs::metadata(args.path.as_ref())?.len();
             let live = storage.live_bytes()?;
             let garbage = file_size.saturating_sub(live);
