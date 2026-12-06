@@ -8,6 +8,21 @@ use pswd_core::{Password, Storage};
 
 use crate::colors;
 
+pub fn lock_storage(path: &StoragePath) -> io::Result<File> {
+    let mut lock_path = path.as_ref().as_os_str().to_owned();
+    lock_path.push(".lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn open(path: &StoragePath) -> io::Result<Storage<File>> {
     let master = prompt_password(format!("Password for {}: ", colors::path(path)))?;
     let file = OpenOptions::new()
@@ -86,6 +101,38 @@ impl std::str::FromStr for StoragePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_file_serializes_access_and_is_private() {
+        let path = std::env::temp_dir().join(format!("pswd-lock-test-{}", std::process::id()));
+        let storage_path: StoragePath = path.to_string_lossy().parse().unwrap();
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let _ = std::fs::remove_file(&lock_path);
+
+        let lock = lock_storage(&storage_path).unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        contender.try_lock().unwrap();
+        drop(contender);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(lock_path).unwrap();
+    }
 
     #[test]
     fn tilde_is_expanded() {

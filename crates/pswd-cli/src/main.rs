@@ -13,8 +13,8 @@ use std::{
 
 use args::PswdArgs;
 use clap::Parser;
-use pswd_core::{PassName, Password};
-use utils::open;
+use pswd_core::{PassName, Password, Storage};
+use utils::{lock_storage, open};
 
 fn main() {
     if let Err(e) = run() {
@@ -27,9 +27,18 @@ fn run() -> Result<()> {
     let args = PswdArgs::parse();
     use args::Commands::*;
     match args.command {
-        Init { storage, master } => init::init(&storage.unwrap_or(args.path), master),
-        Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
+        Init { storage } => {
+            let path = storage.unwrap_or(args.path);
+            let _lock = lock_storage(&path)?;
+            init::init(&path)
+        }
+        Compact { storage } => {
+            let path = storage.unwrap_or(args.path);
+            let _lock = lock_storage(&path)?;
+            compact::compact(&path)
+        }
         List { target } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             let target = target.unwrap_or_default();
             let names = storage.search(&target)?;
@@ -47,6 +56,7 @@ fn run() -> Result<()> {
             }))
         }
         Move { old, new, force } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             if !force
                 && PassName::new(new.as_str()) != PassName::new(old.as_str())
@@ -57,9 +67,12 @@ fn run() -> Result<()> {
                     format!("{} already exists", new),
                 ));
             }
-            storage.rename(&old, &new)
+            storage.rename(&old, &new)?;
+            warn_if_compaction_recommended(&mut storage, &args.path);
+            Ok(())
         }
         Remove { name, force } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             storage.remove(&name).or_else(|e| {
                 if force && e.kind() == ErrorKind::NotFound {
@@ -67,9 +80,12 @@ fn run() -> Result<()> {
                 } else {
                     Err(e)
                 }
-            })
+            })?;
+            warn_if_compaction_recommended(&mut storage, &args.path);
+            Ok(())
         }
         Show { name, clip } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             let reader = storage.read(&name)?;
 
@@ -98,6 +114,7 @@ fn run() -> Result<()> {
             clip,
             force,
         } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             let exists = storage.exists(&name)?;
             if !force && exists {
@@ -113,6 +130,7 @@ fn run() -> Result<()> {
             } else {
                 storage.insert(&name, &mut password.as_bytes(), now)?;
             }
+            warn_if_compaction_recommended(&mut storage, &args.path);
             if clip {
                 clipboard::copy(&name, &password, args.timeout)
             } else {
@@ -130,6 +148,7 @@ fn run() -> Result<()> {
             multiline,
             force,
         } => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             if !force && storage.exists(&name)? {
                 return already_exists(&name);
@@ -141,9 +160,12 @@ fn run() -> Result<()> {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(Error::other)?;
-            storage.insert(&name, &mut content.as_bytes(), now)
+            storage.insert(&name, &mut content.as_bytes(), now)?;
+            warn_if_compaction_recommended(&mut storage, &args.path);
+            Ok(())
         }
         Info => {
+            let _lock = lock_storage(&args.path)?;
             let mut storage = open(&args.path)?;
             let file_size = std::fs::metadata(args.path.as_ref())?.len();
             let live = storage.live_bytes()?;
@@ -159,6 +181,37 @@ fn run() -> Result<()> {
             Ok(())
         }
         ClearClipboard { time, hash } => clipboard::clear(time, Some(hash)),
+    }
+}
+
+fn warn_if_compaction_recommended(storage: &mut Storage<std::fs::File>, path: &utils::StoragePath) {
+    let Ok(file_size) = std::fs::metadata(path.as_ref()).map(|metadata| metadata.len()) else {
+        return;
+    };
+    let Ok(live_size) = storage.live_bytes() else {
+        return;
+    };
+    if should_recommend_compaction(file_size, live_size) {
+        eprintln!("Storage has substantial obsolete data; run `pswd compact` to reclaim space.");
+    }
+}
+
+fn should_recommend_compaction(file_size: u64, live_size: u64) -> bool {
+    let garbage = file_size.saturating_sub(live_size);
+    garbage >= 64 * 1024 && garbage >= live_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_recommend_compaction;
+
+    #[test]
+    fn recommends_only_when_garbage_is_at_least_64_kib_and_half_the_file() {
+        assert!(!should_recommend_compaction(128 * 1024, 64 * 1024 + 1));
+        assert!(should_recommend_compaction(128 * 1024, 64 * 1024));
+        assert!(should_recommend_compaction(128 * 1024, 64 * 1024 - 1));
+        assert!(!should_recommend_compaction(64 * 1024 - 1, 0));
+        assert!(should_recommend_compaction(128 * 1024 + 1, 64 * 1024));
     }
 }
 
