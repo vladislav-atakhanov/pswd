@@ -12,18 +12,18 @@ use zeroize::Zeroizing;
 use crate::StorageBackend;
 
 /// Maximum page size. Pages are variable-length; this bounds a single page.
-pub const PAGE_SIZE: usize = 4096;
-pub const DATA_START: u64 = 192;
+pub(crate) const PAGE_SIZE: usize = 4096;
+pub(crate) const DATA_START: u64 = 192;
 const HEADER_LEN: usize = 1 + 8 + 4 + 24 + 2;
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const LENGTH_LEN: usize = 2;
 const LENGTH_OFFSET: usize = 1 + 8 + 4 + NONCE_LEN;
-pub const MAX_PLAINTEXT: usize = PAGE_SIZE - HEADER_LEN - TAG_LEN;
+pub(crate) const MAX_PLAINTEXT: usize = PAGE_SIZE - HEADER_LEN - TAG_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum PageKind {
+pub(crate) enum PageKind {
     TreeLeaf = 1,
     TreeInternal = 2,
 }
@@ -42,7 +42,7 @@ impl PageKind {
     }
 }
 
-pub struct PageStore {
+pub(crate) struct PageStore {
     tree_key: Zeroizing<[u8; 32]>,
     next_offset: u64,
 }
