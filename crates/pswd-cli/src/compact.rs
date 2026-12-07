@@ -17,6 +17,14 @@ use crate::{
 /// garbage and atomically replaces the old file via a `.new` tmp file.
 /// The master password stays the same.
 pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()> {
+    compact_with_kdf(storage_path, master, None)
+}
+
+fn compact_with_kdf(
+    storage_path: &StoragePath,
+    master: &Password,
+    kdf_parameters: Option<pswd_core::KdfParameters>,
+) -> Result<()> {
     let path = storage_path.as_ref();
     let before = fs::metadata(path)?.len();
     let file = OpenOptions::new().read(true).open(path)?;
@@ -31,7 +39,10 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
     }
     let new_file = create_private_new(&tmp)?;
     let result = (|| {
-        let mut new = Storage::init(new_file, master)?;
+        let mut new = match kdf_parameters {
+            Some(parameters) => Storage::init_with_kdf_parameters(new_file, master, parameters)?,
+            None => Storage::init(new_file, master)?,
+        };
         pswd_core::copy_all(&mut old, &mut new)
     })();
     if let Err(e) = result {
@@ -86,7 +97,7 @@ pub fn recover(storage_path: &StoragePath) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pswd_core::Storage;
+    use pswd_core::{KdfParameters, Storage};
     use std::{
         fs::File,
         io::{ErrorKind, Read},
@@ -94,6 +105,11 @@ mod tests {
     };
 
     const MASTER: &str = "master";
+    const TEST_KDF: KdfParameters = KdfParameters {
+        memory_cost: 8,
+        time_cost: 1,
+        parallelism: 1,
+    };
 
     fn master_password() -> Password {
         Password::from(MASTER.to_string())
@@ -115,7 +131,9 @@ mod tests {
     }
 
     fn insert_garbage(path: &Path, master: &str) {
-        let mut storage = Storage::init(File::create_new(path).unwrap(), master).unwrap();
+        let mut storage =
+            Storage::init_with_kdf_parameters(File::create_new(path).unwrap(), master, TEST_KDF)
+                .unwrap();
         for i in 0..8 {
             let content = vec![i as u8; 128];
             storage
@@ -137,7 +155,12 @@ mod tests {
 
         insert_garbage(&path, MASTER);
         fs::write(&tmp, b"stale temporary file").unwrap();
-        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
 
         assert!(!tmp.exists());
         let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
@@ -164,7 +187,12 @@ mod tests {
 
         insert_garbage(&path, MASTER);
         let before = fs::metadata(&path).unwrap().len();
-        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
         let after = fs::metadata(&path).unwrap().len();
 
         assert!(
@@ -183,7 +211,9 @@ mod tests {
         let master = master_password();
 
         // Source is what N individual inserts produce.
-        let mut storage = Storage::init(File::create_new(&path).unwrap(), MASTER).unwrap();
+        let mut storage =
+            Storage::init_with_kdf_parameters(File::create_new(&path).unwrap(), MASTER, TEST_KDF)
+                .unwrap();
         for i in 0..N {
             let content = format!("secret-{i}");
             storage
@@ -197,7 +227,12 @@ mod tests {
         drop(storage);
         let inserted_size = fs::metadata(&path).unwrap().len();
 
-        compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
         let compacted_size = fs::metadata(&path).unwrap().len();
 
         assert!(
@@ -232,7 +267,12 @@ mod tests {
         insert_garbage(&path, MASTER);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
 
-        compact_with(&path.to_string_lossy().parse().unwrap(), &master_password()).unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master_password(),
+            Some(TEST_KDF),
+        )
+        .unwrap();
 
         assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 != 0o400);
         clean(&path);
@@ -246,7 +286,12 @@ mod tests {
         let path = temp_path("private.pswd");
         clean(&path);
         insert_garbage(&path, MASTER);
-        compact_with(&path.to_string_lossy().parse().unwrap(), &master_password()).unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master_password(),
+            Some(TEST_KDF),
+        )
+        .unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
