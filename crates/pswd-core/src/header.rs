@@ -169,7 +169,7 @@ impl KdfParameters {
 
     /// Rejects untrusted values before they reach Argon2, which would
     /// otherwise try to allocate the requested amount of memory.
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.memory_cost == 0
             || self.memory_cost > MEMORY_COST_MAX
             || self.time_cost == 0
@@ -302,9 +302,19 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn test_header() -> Header {
+        let mut header = Header::new().unwrap();
+        header.kdf_parameters = KdfParameters {
+            memory_cost: 8,
+            time_cost: 1,
+            parallelism: 1,
+        };
+        header
+    }
+
     #[test]
     fn header_round_trip() {
-        let header = Header::new().unwrap();
+        let header = test_header();
         let mut buf = Vec::new();
         header.write_all(&mut buf, "master").unwrap();
         assert_eq!(buf.len(), 128);
@@ -320,7 +330,7 @@ mod tests {
 
     #[test]
     fn aad_tamper_is_rejected() {
-        let header = Header::new().unwrap();
+        let header = test_header();
         let mut buf = Vec::new();
         header.write_all(&mut buf, "master").unwrap();
 
@@ -336,7 +346,7 @@ mod tests {
 
     #[test]
     fn absurd_kdf_parameters_are_rejected() {
-        let header = Header::new().unwrap();
+        let header = test_header();
         let mut buf = Vec::new();
         header.write_all(&mut buf, "master").unwrap();
 

@@ -14,6 +14,7 @@ mod tree;
 use crate::{commit::CommitRecord, header::Header};
 use backend::StorageBackend;
 use commit::CommitSlot;
+pub use header::KdfParameters;
 pub(crate) use page::{DATA_START, MAX_PLAINTEXT, PAGE_SIZE, PageKind, PageStore};
 pub use pass_name::PassName;
 
@@ -56,10 +57,28 @@ impl<B: StorageBackend> Storage<B> {
     /// contents are overwritten in the written regions but the backend is not
     /// truncated, so callers that need a fresh container should provide an
     /// empty backend (for example a newly created file).
-    pub fn init(mut backend: B, master_password: &str) -> Result<Self> {
+    pub fn init(backend: B, master_password: &str) -> Result<Self> {
+        Self::init_with_kdf_parameters(
+            backend,
+            master_password,
+            KdfParameters {
+                memory_cost: 64 * 1024,
+                time_cost: 3,
+                parallelism: 1,
+            },
+        )
+    }
+
+    pub fn init_with_kdf_parameters(
+        mut backend: B,
+        master_password: &str,
+        kdf_parameters: KdfParameters,
+    ) -> Result<Self> {
+        kdf_parameters.validate()?;
         backend.seek(SeekFrom::Start(0))?;
 
-        let header = Header::new()?;
+        let mut header = Header::new()?;
+        header.kdf_parameters = kdf_parameters;
         header.write_all(&mut backend, master_password)?;
 
         let first = CommitRecord::new(0, 0, header.vault_key.as_slice(), CommitSlot::A)?;
@@ -436,14 +455,36 @@ mod tests {
         commit::{COMMIT_B_OFFSET, COMMIT_LEN},
         header::PSWD_MAGIC,
     };
-    use std::io::Cursor;
+    use std::{
+        io::{Cursor, Seek},
+        sync::OnceLock,
+    };
 
     const PASSWORD: &str = "master";
 
     type TestIo = Cursor<Vec<u8>>;
 
+    fn empty_vault_bytes() -> &'static [u8] {
+        static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+        BASE.get_or_init(|| {
+            let mut storage = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+            storage.header.kdf_parameters = header::KdfParameters {
+                memory_cost: 8,
+                time_cost: 1,
+                parallelism: 1,
+            };
+            storage.backend.seek(SeekFrom::Start(0)).unwrap();
+            storage
+                .header
+                .write_all(&mut storage.backend, PASSWORD)
+                .unwrap();
+            storage.backend.sync().unwrap();
+            into_bytes(storage)
+        })
+    }
+
     fn new_vault() -> Storage<TestIo> {
-        Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap()
+        Storage::open(Cursor::new(empty_vault_bytes().to_vec()), PASSWORD).unwrap()
     }
 
     fn reopen(storage: Storage<TestIo>) -> Storage<TestIo> {
@@ -462,6 +503,23 @@ mod tests {
         let start = slot.offset() as usize;
         bytes[start..start + COMMIT_LEN].fill(0);
         bytes
+    }
+
+    #[test]
+    #[ignore = "uses production Argon2 parameters"]
+    fn default_kdf_vault_round_trip() {
+        let storage = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        let bytes = into_bytes(storage);
+        let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
+        assert_eq!(
+            storage.header.kdf_parameters,
+            header::KdfParameters {
+                memory_cost: 64 * 1024,
+                time_cost: 3,
+                parallelism: 1,
+            }
+        );
+        assert_eq!(storage.root(), 0);
     }
 
     #[test]
@@ -731,7 +789,7 @@ mod tests {
     fn copy_all_from_empty_storage_leaves_dst_empty() {
         let mut src = new_vault();
         assert!(src.search("").unwrap().is_empty());
-        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        let mut dst = new_vault();
         copy_all(&mut src, &mut dst).unwrap();
         assert!(dst.search("").unwrap().is_empty());
         assert_eq!(dst.generation(), 0);
@@ -754,7 +812,7 @@ mod tests {
             .map(|(name, _)| read_to_string(src.read(name.as_str()).unwrap()))
             .collect();
 
-        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        let mut dst = new_vault();
         copy_all(&mut src, &mut dst).unwrap();
 
         let got: Vec<_> = dst.search("").unwrap();
@@ -787,7 +845,7 @@ mod tests {
         }
         let before = into_bytes_ref(&src).len();
 
-        let mut dst = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
+        let mut dst = new_vault();
         copy_all(&mut src, &mut dst).unwrap();
 
         let after = into_bytes_ref(&dst).len();
