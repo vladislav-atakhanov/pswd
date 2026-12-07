@@ -18,7 +18,7 @@ use crate::{
 /// The master password stays the same.
 pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()> {
     let path = storage_path.as_ref();
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file = OpenOptions::new().read(true).open(path)?;
     let mut old = Storage::open(file, master)?;
 
     let mut tmp: PathBuf = path.to_owned();
@@ -212,6 +212,22 @@ mod tests {
             assert_eq!(content, format!("secret-{i}"));
         }
         drop(storage);
+        clean(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_read_only_vault() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("readonly.pswd");
+        clean(&path);
+        insert_garbage(&path, MASTER);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        compact_with(&path.to_string_lossy().parse().unwrap(), &master_password()).unwrap();
+
+        assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 != 0o400);
         clean(&path);
     }
 
