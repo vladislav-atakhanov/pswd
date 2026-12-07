@@ -49,7 +49,7 @@ fn compact_with_kdf(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    drop(old);
+    drop(old); // release source handle before rename (Windows can't replace an open file)
     let after = fs::metadata(&tmp)?.len();
     if let Err(e) = fs::rename(&tmp, storage_path) {
         let _ = fs::remove_file(&tmp);
@@ -200,6 +200,40 @@ mod tests {
             "compacted file should be smaller: {after} < {before}"
         );
         assert!(!tmp_path(&path).exists());
+        clean(&path);
+    }
+
+    #[test]
+    fn compact_replaces_file_and_can_run_again() {
+        // Regression: compact must release the source handle before rename (Windows can't
+        // replace an open file) and must leave a reopenable vault at the original path.
+        let path = temp_path("twice.pswd");
+        clean(&path);
+        let master = master_password();
+
+        insert_garbage(&path, MASTER);
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
+        compact_with_kdf(
+            &path.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
+
+        assert!(!tmp_path(&path).exists());
+        let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
+        let names: Vec<_> = storage
+            .search("")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["alpha"]);
         clean(&path);
     }
 

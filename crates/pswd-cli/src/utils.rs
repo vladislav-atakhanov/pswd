@@ -100,18 +100,31 @@ pub fn create_private_new(path: &Path) -> io::Result<File> {
     }
 }
 
-#[cfg(unix)]
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()
-}
-
-#[cfg(not(unix))]
-pub fn sync_parent_directory(_path: &Path) -> io::Result<()> {
-    Ok(())
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        // Windows needs FILE_FLAG_BACKUP_SEMANTICS to open a directory handle for sync.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)?
+            .sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parent;
+        Ok(())
+    }
 }
 
 pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
