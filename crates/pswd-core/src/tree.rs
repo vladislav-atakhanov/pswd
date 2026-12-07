@@ -630,25 +630,29 @@ pub(crate) fn build_tree<B: StorageBackend>(
     }
     let mut chunks: Vec<Vec<TreeEntry>> = Vec::new();
     let mut chunk = Vec::new();
+    let mut chunk_size = U16_LEN;
     for entry in entries {
-        chunk.push(entry);
-        if (LeafNode {
-            entries: chunk.clone(),
-        })
-        .encode()
-        .is_err()
+        let name_len = u16::try_from(entry.name.as_str().len()).map_err(|_| invalid_input())?;
+        if !valid_entry_offset(entry.offset, entry.length)
+            || chunk
+                .last()
+                .is_some_and(|last: &TreeEntry| last.name.normalized() >= entry.name.normalized())
         {
-            let last = chunk.pop().unwrap();
+            return Err(invalid_input());
+        }
+        let entry_size = U16_LEN + name_len as usize + ENTRY_META_LEN;
+        if chunk.len() == u16::MAX as usize || chunk_size + entry_size > MAX_PLAINTEXT {
             if chunk.is_empty() {
                 return Err(invalid_input());
             }
             chunks.push(std::mem::take(&mut chunk));
-            chunk.push(last);
-            LeafNode {
-                entries: chunk.clone(),
+            chunk_size = U16_LEN;
+            if chunk_size + entry_size > MAX_PLAINTEXT {
+                return Err(invalid_input());
             }
-            .encode()?;
         }
+        chunk_size += entry_size;
+        chunk.push(entry);
     }
     if !chunk.is_empty() {
         chunks.push(chunk);
@@ -1172,6 +1176,35 @@ mod tests {
             1
         );
         assert!(!bytes.windows("alpha".len()).any(|w| w == b"alpha"));
+    }
+
+    #[test]
+    fn build_tree_sizes_leaf_entries_without_encoding_each_prefix() {
+        let (mut backend, mut store) = store();
+        let max_name_len = MAX_PLAINTEXT - U16_LEN * 2 - ENTRY_META_LEN;
+        let root = build_tree(
+            &mut backend,
+            &mut store,
+            GENERATION,
+            vec![entry(&"a".repeat(max_name_len), 0)],
+        )
+        .unwrap();
+        assert!(matches!(
+            read_node(&mut backend, &store, root).unwrap(),
+            Node::Leaf(_)
+        ));
+
+        assert_eq!(
+            build_tree(
+                &mut backend,
+                &mut store,
+                GENERATION,
+                vec![entry(&"a".repeat(max_name_len + 1), 0)],
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
     }
 
     #[test]
