@@ -124,6 +124,79 @@ impl<B: StorageBackend> Storage<B> {
         self.active_commit.generation()
     }
 
+    /// Restores the previous commit if the active root or its live data is corrupt.
+    /// Returns `true` when the previous snapshot was promoted.
+    pub fn recover(&mut self) -> Result<bool> {
+        let active_error = match self.validate_root(self.active_commit.root()) {
+            Ok(()) => return Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+
+        let fallback_slot = self.active_slot.other();
+        self.backend.seek(SeekFrom::Start(fallback_slot.offset()))?;
+        let Some(fallback) = read_commit(
+            &mut self.backend,
+            self.header.vault_key.as_slice(),
+            fallback_slot,
+        )?
+        else {
+            return Err(active_error);
+        };
+        if fallback.generation() >= self.active_commit.generation() {
+            return Err(active_error);
+        }
+        match self.validate_root(fallback.root()) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Err(active_error);
+            }
+            Err(error) => return Err(error),
+        }
+
+        let generation = self
+            .active_commit
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let record = CommitRecord::new(
+            fallback.root(),
+            generation,
+            self.header.vault_key.as_slice(),
+            self.active_slot,
+        )?;
+        record.write_to(&mut self.backend, self.active_slot.offset())?;
+        self.backend.sync()?;
+        self.active_commit = record;
+        Ok(true)
+    }
+
+    fn validate_root(&mut self, root: u64) -> Result<()> {
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        tree::live_bytes(&mut self.backend, &page_store, root)?;
+        for entry in tree::scan_prefix(&mut self.backend, &page_store, root, "")? {
+            data::read(
+                &mut self.backend,
+                &self.header.vault_key,
+                entry.offset,
+                entry.length,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn page_store(&mut self) -> Result<(&mut B, PageStore)> {
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         Ok((&mut self.backend, page_store))
@@ -425,6 +498,26 @@ mod tests {
 
         let error = Storage::open(Cursor::new(bytes), PASSWORD).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn recover_promotes_previous_root_when_active_page_is_corrupt() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"old".as_slice(), Duration::ZERO)
+            .unwrap();
+        storage
+            .insert("alpha", &mut b"new".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        let active_root = storage.root() as usize;
+        let mut bytes = into_bytes(storage);
+        bytes[active_root] ^= 1;
+
+        let mut storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
+        assert!(storage.recover().unwrap());
+        assert_eq!(storage.generation(), 3);
+        assert_eq!(read_to_string(storage.read("alpha").unwrap()), "old");
+        assert!(!storage.recover().unwrap());
     }
 
     #[test]

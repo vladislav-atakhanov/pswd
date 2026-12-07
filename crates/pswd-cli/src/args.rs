@@ -96,6 +96,9 @@ pub(crate) enum Commands {
     #[command(name = "compact", alias = "gc")]
     Compact { storage: Option<StoragePath> },
 
+    /// Restore the previous snapshot if the current one is corrupted.
+    Recover { storage: Option<StoragePath> },
+
     /// Show storage size and garbage.
     Info,
 

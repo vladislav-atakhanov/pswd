@@ -32,6 +32,7 @@ fn run() -> Result<()> {
     match args.command {
         Init { storage } => init::init(&storage.unwrap_or(args.path)),
         Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
+        Recover { storage } => compact::recover(&storage.unwrap_or(args.path)),
         List { target } => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;

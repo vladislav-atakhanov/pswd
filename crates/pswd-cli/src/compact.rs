@@ -50,6 +50,27 @@ pub fn compact(storage_path: &StoragePath) -> Result<()> {
     compact_with(storage_path, &master)
 }
 
+pub fn recover(storage_path: &StoragePath) -> Result<()> {
+    let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
+    let _lock = lock_storage(storage_path)?;
+    let mut storage = Storage::open(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(storage_path.as_ref())?,
+        &master,
+    )?;
+    if storage.recover()? {
+        println!(
+            "Restored previous snapshot in {}",
+            colors::path(storage_path)
+        );
+    } else {
+        println!("No recovery needed for {}", colors::path(storage_path));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
