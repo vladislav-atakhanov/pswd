@@ -9,7 +9,7 @@ mod utils;
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result},
+    io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result, Write},
     num::NonZeroUsize,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -87,7 +87,7 @@ fn run() -> Result<()> {
             })?;
             Ok(())
         }
-        Show { name, clip } => {
+        Show { name, clip, yes } => {
             let master = storage_password(&args.path)?;
             let name = if let Some(name) = name {
                 storage_name(&name)
@@ -113,6 +113,10 @@ fn run() -> Result<()> {
                 storage_name(&selected)
             };
 
+            if clip.is_none() && !yes && !confirm_display(display_name(&name))? {
+                return Ok(());
+            }
+
             let _lock = lock_storage_shared(&args.path)?;
             let mut storage = open(&args.path, &master)?;
             display_entry(&mut storage, &name, clip, args.timeout)
@@ -123,6 +127,7 @@ fn run() -> Result<()> {
             no_symbols,
             clip,
             force,
+            yes,
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
@@ -131,6 +136,9 @@ fn run() -> Result<()> {
             let exists = storage.exists(&name)?;
             if !force && exists {
                 return already_exists(display_name(&name));
+            }
+            if !clip && !yes && !confirm_display(display_name(&name))? {
+                return Ok(());
             }
             let password = generate::generate_password(length, true, !no_symbols)?;
             let now = SystemTime::now()
@@ -213,6 +221,20 @@ fn display_entry(
         io::copy(&mut reader, &mut stdout)?;
         Ok(())
     }
+}
+
+fn confirm_display(name: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        return Err(Error::other(
+            "Refusing to display a password without a terminal; use --yes to confirm",
+        ));
+    }
+
+    eprint!("Display password for {name} on screen? [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES"))
 }
 
 fn missing_entry(target: &str) -> Error {

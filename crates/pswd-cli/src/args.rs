@@ -21,6 +21,10 @@ pub(crate) enum Commands {
     /// Show an entry, or pick one with fzf when no name is given.
     Show {
         name: Option<String>,
+
+        #[arg(long)]
+        yes: bool,
+
         #[arg(
             short,
             long,
@@ -51,8 +55,13 @@ pub(crate) enum Commands {
         #[arg(short)]
         clip: bool,
 
+        /// Overwrite an existing entry.
         #[arg(short, long)]
         force: bool,
+
+        /// Skip confirmation before displaying the generated password.
+        #[arg(long)]
+        yes: bool,
     },
 
     /// Insert a new password from a hidden prompt or stdin.
@@ -127,18 +136,22 @@ mod tests {
             args.command,
             Commands::Show {
                 name: None,
-                clip: None
+                clip: None,
+                yes: false
             }
         ));
 
         let args = PswdArgs::try_parse_from(["pswd", "show", "--clip"]).unwrap();
         assert!(
-            matches!(args.command, Commands::Show { name: None, clip: Some(n) } if n.get() == 1)
+            matches!(args.command, Commands::Show { name: None, clip: Some(n), yes: false } if n.get() == 1)
         );
 
         let args = PswdArgs::try_parse_from(["pswd", "show", "mail", "--clip=2"]).unwrap();
         assert!(
-            matches!(args.command, Commands::Show { name: Some(name), clip: Some(n) } if name == "mail" && n.get() == 2)
+            matches!(args.command, Commands::Show { name: Some(name), clip: Some(n), yes: false } if name == "mail" && n.get() == 2)
         );
+
+        let args = PswdArgs::try_parse_from(["pswd", "show", "--yes"]).unwrap();
+        assert!(matches!(args.command, Commands::Show { yes: true, .. }));
     }
 }
