@@ -18,7 +18,18 @@ fn lock_storage_with(path: &StoragePath, shared: bool) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(lock_path)?;
+    let file = match options.open(&lock_path) {
+        Ok(file) => file,
+        // Read-only commands can still lock an existing lock file or read the vault if absent.
+        Err(error) if shared => match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(lock_error) if lock_error.kind() == io::ErrorKind::NotFound => {
+                return File::open(path.as_ref());
+            }
+            Err(_) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
     if shared {
         file.lock_shared()?;
     } else {
