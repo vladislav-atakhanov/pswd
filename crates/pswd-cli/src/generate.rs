@@ -64,5 +64,59 @@ pub fn generate_password(
         password.push(set[char_index] as char);
     }
 
+    let mut required_sets = Vec::new();
+    if numbers {
+        required_sets.push(NUMBERS);
+    }
+    if symbols {
+        required_sets.push(SYMBOLS);
+    }
+    if required_sets.len() > length.get() {
+        required_sets.swap_remove(random_index(required_sets.len())?);
+    }
+
+    let mut positions: Vec<usize> = (0..length.get()).collect();
+    for set in required_sets {
+        let position = positions.swap_remove(random_index(positions.len())?);
+        password.remove(position);
+        password.insert(position, set[random_index(set.len())?] as char);
+    }
+
     Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_password;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn includes_each_enabled_character_set_when_length_allows() {
+        for (length, numbers, symbols) in [
+            (1, true, false),
+            (1, false, true),
+            (1, true, true),
+            (8, true, true),
+            (8, true, false),
+            (8, false, true),
+            (8, false, false),
+        ] {
+            let password =
+                generate_password(NonZeroUsize::new(length).unwrap(), numbers, symbols).unwrap();
+            assert_eq!(password.len(), length);
+            if numbers && (length > 1 || !symbols) {
+                assert!(password.chars().any(|c| c.is_ascii_digit()));
+            }
+            if symbols && (length > 1 || !numbers) {
+                assert!(password.chars().any(|c| !c.is_ascii_alphanumeric()));
+            }
+            if length == 1 && numbers && symbols {
+                assert!(
+                    password
+                        .chars()
+                        .any(|c| c.is_ascii_digit() || !c.is_ascii_alphanumeric())
+                );
+            }
+        }
+    }
 }
