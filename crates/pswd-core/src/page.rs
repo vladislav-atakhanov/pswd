@@ -206,6 +206,7 @@ impl PageStore {
         Ok(total_len)
     }
 
+    #[cfg(test)]
     pub fn next_offset(&self) -> u64 {
         self.next_offset
     }
