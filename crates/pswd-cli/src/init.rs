@@ -37,10 +37,7 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         let new_master = get_master_password(&msg, "Repeat new password: ")?;
         let _lock = lock_storage(storage_path)?;
 
-        let old_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(storage_path.as_ref())?;
+        let old_file = OpenOptions::new().read(true).open(storage_path.as_ref())?;
         let mut old = Storage::open(old_file, &old_master)?;
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");

@@ -18,6 +18,7 @@ use crate::{
 /// The master password stays the same.
 pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()> {
     let path = storage_path.as_ref();
+    let before = fs::metadata(path)?.len();
     let file = OpenOptions::new().read(true).open(path)?;
     let mut old = Storage::open(file, master)?;
 
@@ -38,6 +39,7 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
         return Err(e);
     }
     drop(old);
+    let after = fs::metadata(&tmp)?.len();
     if let Err(e) = fs::rename(&tmp, storage_path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -45,7 +47,12 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
     // Make the rename itself durable, not just the file contents.
     sync_parent_directory(path)?;
 
-    println!("Compacted {}", colors::path(storage_path));
+    println!(
+        "Compacted {} ({} -> {} bytes)",
+        colors::path(storage_path),
+        before,
+        after
+    );
     Ok(())
 }
 
