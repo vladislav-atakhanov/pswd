@@ -144,6 +144,7 @@ pub(crate) fn upsert_at<B: StorageBackend>(
     }
     match insert_at(backend, page_store, root, write_generation, entry)? {
         Mutation::Unchanged => Ok(root),
+        Mutation::Empty => Err(invalid_node()),
         Mutation::Node { offset, .. } => Ok(offset),
         Mutation::Split {
             offset, sep, right, ..
@@ -173,11 +174,19 @@ pub(crate) fn remove_at<B: StorageBackend>(
     if root == 0 {
         return Ok(0);
     }
-    match remove_node(backend, page_store, root, write_generation, name)? {
-        Mutation::Unchanged => Ok(root),
-        Mutation::Node { offset, .. } => Ok(offset),
+    let root = match remove_node(backend, page_store, root, write_generation, name)? {
+        Mutation::Unchanged => return Ok(root),
+        Mutation::Node { offset, .. } => offset,
+        Mutation::Empty => return Ok(0),
         // Removal never grows a node, so a split cannot happen.
-        Mutation::Split { .. } => Err(invalid_node()),
+        Mutation::Split { .. } => return Err(invalid_node()),
+    };
+    let mut root = root;
+    loop {
+        match read_node(backend, page_store, root)? {
+            Node::Internal(node) if node.children.len() == 1 => root = node.children[0],
+            _ => return Ok(root),
+        }
     }
 }
 
@@ -188,6 +197,7 @@ enum Node {
 
 enum Mutation {
     Unchanged,
+    Empty,
     Node {
         offset: u64,
         min: MinUpdate,
@@ -351,6 +361,7 @@ fn insert_internal<B: StorageBackend>(
 ) -> Result<Mutation> {
     let min = match mutation {
         Mutation::Unchanged => return Ok(Mutation::Unchanged),
+        Mutation::Empty => return Err(invalid_node()),
         Mutation::Node { offset, min } => {
             node.children[index] = offset;
             update_separator(&mut node, index, &min);
@@ -475,13 +486,60 @@ fn remove_node<B: StorageBackend>(
                 remove_node(backend, page_store, node.children[index], generation, name)?;
             let min = match mutation {
                 Mutation::Unchanged => return Ok(Mutation::Unchanged),
-                Mutation::Node { offset, min, .. } => {
+                Mutation::Empty => {
+                    let new_min = if index == 0 {
+                        node.separators.first().cloned()
+                    } else {
+                        None
+                    };
+                    node.children.remove(index);
+                    if !node.separators.is_empty() {
+                        node.separators.remove(if index < node.separators.len() {
+                            index
+                        } else {
+                            index - 1
+                        });
+                    }
+                    if node.children.is_empty() {
+                        return Ok(Mutation::Empty);
+                    }
+                    let min = if index == 0 {
+                        MinUpdate::Now(new_min)
+                    } else {
+                        MinUpdate::Same
+                    };
+                    if node.children.len() > 1 {
+                        let merge_index = index.saturating_sub(1).min(node.children.len() - 2);
+                        merge_children(backend, page_store, generation, &mut node, merge_index)?;
+                    }
+                    if node.children.len() == 1 {
+                        return Ok(Mutation::Node {
+                            offset: node.children[0],
+                            min,
+                        });
+                    }
+                    min
+                }
+                Mutation::Node { offset, min } => {
                     node.children[index] = offset;
                     update_separator(&mut node, index, &min);
-                    min_for_parent(&node, index, &min)
+                    let min = min_for_parent(&node, index, &min);
+                    if index > 0 {
+                        merge_children(backend, page_store, generation, &mut node, index - 1)?;
+                    }
+                    if index < node.children.len() - 1 {
+                        merge_children(backend, page_store, generation, &mut node, index)?;
+                    }
+                    min
                 }
                 Mutation::Split { .. } => return Err(invalid_node()),
             };
+            if node.children.len() == 1 {
+                return Ok(Mutation::Node {
+                    offset: node.children[0],
+                    min,
+                });
+            }
             let plaintext = node.encode()?;
             let offset = page_store.alloc_write(
                 backend,
@@ -511,10 +569,48 @@ fn remove_leaf<B: StorageBackend>(
         return Ok(Mutation::Unchanged);
     };
     leaf.entries.remove(index);
+    if leaf.entries.is_empty() {
+        return Ok(Mutation::Empty);
+    }
     let min = min_change(old_min, normalized_min(&leaf.entries));
     let plaintext = leaf.encode()?;
     let offset = page_store.alloc_write(backend, PageKind::TreeLeaf, generation, 0, &plaintext)?;
     Ok(Mutation::Node { offset, min })
+}
+
+fn merge_children<B: StorageBackend>(
+    backend: &mut B,
+    page_store: &mut PageStore,
+    generation: u64,
+    parent: &mut InternalNode,
+    left_index: usize,
+) -> Result<bool> {
+    let left = read_node(backend, page_store, parent.children[left_index])?;
+    let right = read_node(backend, page_store, parent.children[left_index + 1])?;
+    let (kind, plaintext) = match (left, right) {
+        (Node::Leaf(mut left), Node::Leaf(right)) => {
+            left.entries.extend(right.entries);
+            match left.encode() {
+                Ok(plaintext) => (PageKind::TreeLeaf, plaintext),
+                Err(_) => return Ok(false),
+            }
+        }
+        (Node::Internal(mut left), Node::Internal(right)) => {
+            left.separators.push(parent.separators[left_index].clone());
+            left.separators.extend(right.separators);
+            left.children.extend(right.children);
+            match left.encode() {
+                Ok(plaintext) => (PageKind::TreeInternal, plaintext),
+                Err(_) => return Ok(false),
+            }
+        }
+        _ => return Ok(false),
+    };
+    let offset = page_store.alloc_write(backend, kind, generation, 0, &plaintext)?;
+    parent.children[left_index] = offset;
+    parent.children.remove(left_index + 1);
+    parent.separators.remove(left_index);
+    Ok(true)
 }
 
 #[derive(Clone)]
@@ -1186,7 +1282,7 @@ mod tests {
         assert_eq!(current.name.as_str(), "aLPHa");
         assert_eq!(current.modified_at, 9);
         let empty = remove_at(&mut backend, &mut store, replaced, GENERATION, "alpha").unwrap();
-        assert_ne!(empty, 0);
+        assert_eq!(empty, 0);
         assert!(
             lookup(&mut backend, &store, empty, "alpha")
                 .unwrap()
@@ -1239,12 +1335,43 @@ mod tests {
             &format!("035-{}", "x".repeat(700)),
         )
         .unwrap();
-        assert_ne!(root, 0);
+        assert_eq!(root, 0);
         assert_eq!(
             scan_prefix(&mut backend, &store, root, "").unwrap().len(),
             0
         );
         assert!(oldest(&mut backend, &store, root).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_leftmost_leaf_keeps_parent_separators_valid() {
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        for index in 0..12 {
+            root = upsert_at(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&format!("{index:03}-{}", "x".repeat(700)), index),
+            )
+            .unwrap();
+        }
+        for index in 0..12 {
+            root = remove_at(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                &format!("{index:03}-{}", "x".repeat(700)),
+            )
+            .unwrap();
+            assert_eq!(
+                scan_prefix(&mut backend, &store, root, "").unwrap().len(),
+                11 - index as usize
+            );
+        }
+        assert_eq!(root, 0);
     }
 
     #[test]
