@@ -46,6 +46,7 @@ pub struct Storage<B: StorageBackend> {
     header: Header,
     active_commit: CommitRecord,
     active_slot: CommitSlot,
+    commit_failed: bool,
 }
 
 impl<B: StorageBackend> Storage<B> {
@@ -72,6 +73,7 @@ impl<B: StorageBackend> Storage<B> {
             header,
             active_commit: first,
             active_slot: CommitSlot::A,
+            commit_failed: false,
         })
     }
 
@@ -95,10 +97,12 @@ impl<B: StorageBackend> Storage<B> {
             header,
             active_commit,
             active_slot,
+            commit_failed: false,
         })
     }
 
     pub fn commit_root(&mut self, new_root: u64) -> Result<()> {
+        self.ensure_commit_healthy()?;
         let generation = self
             .active_commit
             .generation()
@@ -108,9 +112,26 @@ impl<B: StorageBackend> Storage<B> {
         let record =
             CommitRecord::new(new_root, generation, self.header.vault_key.as_slice(), slot)?;
 
-        record.write_to(&mut self.backend, slot.offset())?;
-        self.backend.sync()?;
+        self.persist_commit(record, slot)
+    }
 
+    fn ensure_commit_healthy(&self) -> Result<()> {
+        if self.commit_failed {
+            return Err(Error::other(
+                "Commit write failed; reopen storage before writing again",
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_commit(&mut self, record: CommitRecord, slot: CommitSlot) -> Result<()> {
+        if let Err(error) = record
+            .write_to(&mut self.backend, slot.offset())
+            .and_then(|()| self.backend.sync())
+        {
+            self.commit_failed = true;
+            return Err(error);
+        }
         self.active_commit = record;
         self.active_slot = slot;
         Ok(())
@@ -127,6 +148,7 @@ impl<B: StorageBackend> Storage<B> {
     /// Restores the previous commit if the active root or its live data is corrupt.
     /// Returns `true` when the previous snapshot was promoted.
     pub fn recover(&mut self) -> Result<bool> {
+        self.ensure_commit_healthy()?;
         let active_error = match self.validate_root(self.active_commit.root()) {
             Ok(()) => return Ok(false),
             Err(error)
@@ -177,9 +199,7 @@ impl<B: StorageBackend> Storage<B> {
             self.header.vault_key.as_slice(),
             self.active_slot,
         )?;
-        record.write_to(&mut self.backend, self.active_slot.offset())?;
-        self.backend.sync()?;
-        self.active_commit = record;
+        self.persist_commit(record, self.active_slot)?;
         Ok(true)
     }
 
@@ -242,6 +262,7 @@ impl<B: StorageBackend> Storage<B> {
         reader: &mut impl Read,
         since_epoch: Duration,
     ) -> Result<()> {
+        self.ensure_commit_healthy()?;
         let modified_at = u32::try_from(since_epoch.as_secs() / 60)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
         let mut content = Zeroizing::new(Vec::new());
@@ -316,6 +337,7 @@ impl<B: StorageBackend> Storage<B> {
     }
 
     pub fn remove(&mut self, name: &str) -> Result<()> {
+        self.ensure_commit_healthy()?;
         if self.entry(name)?.is_none() {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
@@ -337,6 +359,7 @@ impl<B: StorageBackend> Storage<B> {
     }
 
     pub fn rename(&mut self, old: &str, new: &str) -> Result<()> {
+        self.ensure_commit_healthy()?;
         let entry = self
             .entry(old)?
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
@@ -377,6 +400,7 @@ pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
     src: &mut Storage<B1>,
     dst: &mut Storage<B2>,
 ) -> Result<()> {
+    dst.ensure_commit_healthy()?;
     let entries = src.search("")?;
     if entries.is_empty() {
         return Ok(());

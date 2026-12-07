@@ -227,6 +227,21 @@ fn check_scenario(
 }
 
 #[test]
+fn failed_commit_cannot_retry_with_reused_nonce() {
+    for (fail_write, fail_sync) in [(Some(1), None), (None, Some(1))] {
+        let mut storage = open_with_failure(empty_vault(), fail_write, fail_sync);
+        assert!(storage.commit_root(42).is_err());
+
+        let (writes, syncs) = (storage.backend.writes, storage.backend.syncs);
+        assert!(storage.commit_root(43).is_err());
+        assert_eq!(
+            (storage.backend.writes, storage.backend.syncs),
+            (writes, syncs)
+        );
+    }
+}
+
+#[test]
 fn insert_faults_leave_before_or_after() {
     check_scenario(
         "insert",
