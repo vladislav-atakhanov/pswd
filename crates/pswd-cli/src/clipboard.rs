@@ -50,7 +50,7 @@ pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<()> {
         child
             .stdin
             .take()
-            .expect("piped stdin")
+            .ok_or_else(|| Error::other("clear-clipboard stdin is not piped"))?
             .write_all(hash.as_bytes())?;
     }
 

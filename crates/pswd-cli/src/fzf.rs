@@ -19,7 +19,10 @@ pub fn pick(candidates: &[String]) -> io::Result<Option<String>> {
     };
 
     {
-        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::other("fzf stdin is not piped"))?;
         for candidate in candidates {
             // fzf may close stdin early on cancel; its exit code decides the outcome.
             if writeln!(stdin, "{candidate}").is_err() {
