@@ -23,6 +23,11 @@ pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<()>
 
     let mut tmp: PathBuf = path.to_owned();
     tmp.as_mut_os_string().push(".new");
+    if let Err(e) = fs::remove_file(&tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     let new_file = create_private_new(&tmp)?;
     let result = (|| {
         let mut new = Storage::init(new_file, master)?;
@@ -124,6 +129,7 @@ mod tests {
         let master = master_password();
 
         insert_garbage(&path, MASTER);
+        fs::write(&tmp, b"stale temporary file").unwrap();
         compact_with(&path.to_string_lossy().parse().unwrap(), &master).unwrap();
 
         assert!(!tmp.exists());

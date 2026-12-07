@@ -44,6 +44,11 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         let mut old = Storage::open(old_file, &old_master)?;
         let mut tmp: PathBuf = storage_path.as_ref().to_owned();
         tmp.as_mut_os_string().push(".new");
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
         let new_file = create_private_new(&tmp)?;
         let result = (|| {
             let mut new = Storage::init(new_file, &new_master)?;
