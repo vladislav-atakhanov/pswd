@@ -26,6 +26,14 @@ pub fn write<B: StorageBackend>(
     vault_key: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<DataRef> {
+    write_with_key(backend, &*data_key(vault_key)?, plaintext)
+}
+
+pub(crate) fn write_with_key<B: StorageBackend>(
+    backend: &mut B,
+    key: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<DataRef> {
     if plaintext.is_empty() {
         return Ok(DataRef {
             offset: 0,
@@ -39,7 +47,7 @@ pub fn write<B: StorageBackend>(
     let mut nonce = [0u8; NONCE_LEN];
     fill(&mut nonce)?;
 
-    let cipher = XChaCha20Poly1305::new(data_key(vault_key)?.as_ref().into());
+    let cipher = XChaCha20Poly1305::new(key.into());
     let encrypted = cipher
         .encrypt(
             XNonce::from_slice(&nonce),
@@ -62,6 +70,15 @@ pub fn write<B: StorageBackend>(
 pub fn read<B: StorageBackend>(
     backend: &mut B,
     vault_key: &[u8; 32],
+    offset: u64,
+    length: u64,
+) -> Result<Zeroizing<Vec<u8>>> {
+    read_with_key(backend, &*data_key(vault_key)?, offset, length)
+}
+
+pub(crate) fn read_with_key<B: StorageBackend>(
+    backend: &mut B,
+    key: &[u8; 32],
     offset: u64,
     length: u64,
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -95,7 +112,7 @@ pub fn read<B: StorageBackend>(
         }
     })?;
 
-    let cipher = XChaCha20Poly1305::new(data_key(vault_key)?.as_ref().into());
+    let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .decrypt(
             XNonce::from_slice(&record[..NONCE_LEN]),
@@ -108,7 +125,7 @@ pub fn read<B: StorageBackend>(
         .map_err(|_| invalid_data())
 }
 
-fn data_key(vault_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+pub(crate) fn data_key(vault_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     let hkdf = Hkdf::<Sha256>::new(None, vault_key);
     let mut key = Zeroizing::new([0u8; 32]);
     hkdf.expand(INFO, key.as_mut())

@@ -420,11 +420,15 @@ pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
         return Ok(());
     }
 
+    let src_key = data::data_key(&src.header.vault_key)?;
+    let dst_key = data::data_key(&dst.header.vault_key)?;
     let mut tree_entries = Vec::with_capacity(entries.len());
     for (name, modified_at) in entries {
-        let mut content = Zeroizing::new(Vec::new());
-        src.read(name.as_str())?.read_to_end(&mut content)?;
-        let data = data::write(&mut dst.backend, &dst.header.vault_key, &content)?;
+        let entry = src
+            .entry(name.as_str())?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
+        let content = data::read_with_key(&mut src.backend, &src_key, entry.offset, entry.length)?;
+        let data = data::write_with_key(&mut dst.backend, &dst_key, &content)?;
         let modified_at = u32::try_from(modified_at.as_secs() / 60)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
         tree_entries.push(tree::TreeEntry {
