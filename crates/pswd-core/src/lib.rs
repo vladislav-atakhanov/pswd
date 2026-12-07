@@ -20,8 +20,8 @@ pub use pass_name::PassName;
 use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;
 
-/// Reads one commit slot, treating only corrupt data as an absent slot.
-/// Real I/O errors are propagated instead of being silently ignored.
+/// Reads one commit slot, treating corrupt or truncated data as absent.
+/// Other I/O errors are propagated instead of being silently ignored.
 fn read_commit<B: StorageBackend>(
     backend: &mut B,
     vault_key: &[u8],
@@ -29,7 +29,14 @@ fn read_commit<B: StorageBackend>(
 ) -> Result<Option<CommitRecord>> {
     match CommitRecord::read_from(backend, vault_key, slot) {
         Ok(record) => Ok(Some(record)),
-        Err(error) if error.kind() == ErrorKind::InvalidData => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -395,6 +402,16 @@ mod tests {
     #[test]
     fn corrupt_inactive_slot_is_ignored() {
         let bytes = corrupt_slot(into_bytes(new_vault()), CommitSlot::B);
+
+        let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
+        assert_eq!(storage.root(), 0);
+        assert_eq!(storage.generation(), 0);
+    }
+
+    #[test]
+    fn truncated_inactive_slot_is_ignored() {
+        let mut bytes = into_bytes(new_vault());
+        bytes.truncate(CommitSlot::B.offset() as usize + COMMIT_LEN / 2);
 
         let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
         assert_eq!(storage.root(), 0);
