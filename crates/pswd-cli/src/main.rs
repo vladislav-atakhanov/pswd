@@ -131,14 +131,14 @@ fn run() -> Result<()> {
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
+            if !clip && !yes && !confirm_display(display_name(&name))? {
+                return Ok(());
+            }
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             let exists = storage.exists(&name)?;
             if !force && exists {
                 return already_exists(display_name(&name));
-            }
-            if !clip && !yes && !confirm_display(display_name(&name))? {
-                return Ok(());
             }
             let password = generate::generate_password(length, true, !no_symbols)?;
             let now = SystemTime::now()
