@@ -46,19 +46,15 @@ pub fn generate_password(
         let set_index = random_index(weights.iter().sum())?;
 
         let mut index = set_index;
-        let selected_set = weights
-            .iter()
-            .position(|&weight| {
-                if index < weight {
-                    true
-                } else {
-                    index -= weight;
-                    false
-                }
-            })
-            .unwrap();
+        let mut set = character_sets[0];
+        for (&weight, &candidate) in weights.iter().zip(&character_sets) {
+            if index < weight {
+                set = candidate;
+                break;
+            }
+            index -= weight;
+        }
 
-        let set = character_sets[selected_set];
         let char_index = random_index(set.len())?;
 
         password.push(set[char_index] as char);
@@ -71,9 +67,8 @@ pub fn generate_password(
     if symbols {
         required_sets.push(SYMBOLS);
     }
-    if required_sets.len() > length.get() {
-        required_sets.swap_remove(random_index(required_sets.len())?);
-    }
+    // length can't fit every required set; keep the earliest ones deterministically.
+    required_sets.truncate(length.get());
 
     let mut positions: Vec<usize> = (0..length.get()).collect();
     for set in required_sets {
