@@ -18,9 +18,9 @@ pub(crate) struct PswdArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
-    /// Show existing password and optionally put it on the clipboard.
+    /// Show an entry, or pick one with fzf when no name is given.
     Show {
-        name: String,
+        name: Option<String>,
         #[arg(
             short,
             long,
@@ -117,5 +117,28 @@ mod tests {
     #[test]
     fn generate_rejects_zero_length() {
         assert!(PswdArgs::try_parse_from(["pswd", "gen", "name", "0"]).is_err());
+    }
+
+    #[test]
+    fn show_parses_optional_name_and_clip() {
+        use crate::args::Commands;
+        let args = PswdArgs::try_parse_from(["pswd", "show"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Commands::Show {
+                name: None,
+                clip: None
+            }
+        ));
+
+        let args = PswdArgs::try_parse_from(["pswd", "show", "--clip"]).unwrap();
+        assert!(
+            matches!(args.command, Commands::Show { name: None, clip: Some(n) } if n.get() == 1)
+        );
+
+        let args = PswdArgs::try_parse_from(["pswd", "show", "mail", "--clip=2"]).unwrap();
+        assert!(
+            matches!(args.command, Commands::Show { name: Some(name), clip: Some(n) } if name == "mail" && n.get() == 2)
+        );
     }
 }

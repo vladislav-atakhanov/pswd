@@ -2,18 +2,21 @@ mod args;
 mod clipboard;
 mod colors;
 mod compact;
+mod fzf;
 mod generate;
 mod init;
 mod utils;
 
 use std::{
+    fs::File,
     io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result},
+    num::NonZeroUsize,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use args::PswdArgs;
 use clap::Parser;
-use pswd_core::{PassName, Password};
+use pswd_core::{PassName, Password, Storage};
 use utils::{
     display_name, is_storage_name, lock_storage, lock_storage_shared, open, open_write,
     storage_name, storage_password,
@@ -50,11 +53,7 @@ fn run() -> Result<()> {
             if count > 0 {
                 return Ok(());
             }
-            Err(Error::other(if target.is_empty() {
-                "Storage is empty".into()
-            } else {
-                format!("{:?} not found", display_name(&target))
-            }))
+            Err(missing_entry(&target))
         }
         Move { old, new, force } => {
             let old = storage_name(&old);
@@ -89,29 +88,34 @@ fn run() -> Result<()> {
             Ok(())
         }
         Show { name, clip } => {
-            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
+            let name = if let Some(name) = name {
+                storage_name(&name)
+            } else {
+                // Read candidates, then release the lock while fzf is interactive.
+                let names: Vec<String> = {
+                    let _lock = lock_storage_shared(&args.path)?;
+                    let mut storage = open(&args.path, &master)?;
+                    storage
+                        .search("")?
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .filter(|name| is_storage_name(name.as_str()))
+                        .map(|name| display_name(name.as_str()).to_owned())
+                        .collect()
+                };
+                if names.is_empty() {
+                    return Err(missing_entry(""));
+                }
+                let Some(selected) = fzf::pick(&names)? else {
+                    return Ok(());
+                };
+                storage_name(&selected)
+            };
+
             let _lock = lock_storage_shared(&args.path)?;
             let mut storage = open(&args.path, &master)?;
-            let reader = storage.read(&name)?;
-
-            if let Some(line) = clip {
-                let mut buf_reader = BufReader::new(reader);
-                let mut content = Password::default();
-                for _ in 0..line.get() {
-                    content.clear();
-                    if buf_reader.read_line(&mut content)? == 0 {
-                        return Err(Error::new(ErrorKind::UnexpectedEof, "File too small"));
-                    }
-                }
-                trim_line_ending(&mut content);
-                clipboard::copy(display_name(&name), &content, args.timeout)
-            } else {
-                let mut stdout = io::stdout().lock();
-                let mut reader = colors::data_from(reader);
-                io::copy(&mut reader, &mut stdout)?;
-                Ok(())
-            }
+            display_entry(&mut storage, &name, clip, args.timeout)
         }
         Generate {
             name,
@@ -182,6 +186,40 @@ fn run() -> Result<()> {
             Ok(())
         }
         ClearClipboard { time } => clipboard::clear(time),
+    }
+}
+
+fn display_entry(
+    storage: &mut Storage<File>,
+    name: &str,
+    clip: Option<NonZeroUsize>,
+    timeout: u64,
+) -> Result<()> {
+    let reader = storage.read(name)?;
+    if let Some(line) = clip {
+        let mut buf_reader = BufReader::new(reader);
+        let mut content = Password::default();
+        for _ in 0..line.get() {
+            content.clear();
+            if buf_reader.read_line(&mut content)? == 0 {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "File too small"));
+            }
+        }
+        trim_line_ending(&mut content);
+        clipboard::copy(display_name(name), &content, timeout)
+    } else {
+        let mut stdout = io::stdout().lock();
+        let mut reader = colors::data_from(reader);
+        io::copy(&mut reader, &mut stdout)?;
+        Ok(())
+    }
+}
+
+fn missing_entry(target: &str) -> Error {
+    if target.is_empty() {
+        Error::other("Storage is empty")
+    } else {
+        Error::other(format!("{:?} not found", display_name(target)))
     }
 }
 
