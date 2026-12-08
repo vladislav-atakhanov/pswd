@@ -9,7 +9,7 @@ mod utils;
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Cursor, Error, ErrorKind, IsTerminal, Read, Result, Write},
+    io::{self, BufRead, Cursor, Error, ErrorKind, IsTerminal, Read, Result, Write},
     num::NonZeroUsize,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -203,13 +203,12 @@ fn display_entry(
     clip: Option<NonZeroUsize>,
     timeout: u64,
 ) -> Result<()> {
-    let reader = storage.read(name)?;
+    let mut reader = storage.read(name)?;
     if let Some(line) = clip {
-        let mut buf_reader = BufReader::new(reader);
         let mut content = Password::default();
         for _ in 0..line.get() {
             content.clear();
-            if buf_reader.read_line(&mut content)? == 0 {
+            if reader.read_line(&mut content)? == 0 {
                 return Err(Error::new(ErrorKind::UnexpectedEof, "File too small"));
             }
         }
@@ -285,18 +284,16 @@ fn read_insert_content(name: &str, multiline: bool) -> Result<Password> {
     Ok(content)
 }
 
-fn replace_first_line(reader: impl Read, new_first_line: &str) -> io::Result<impl Read> {
-    let mut buf_reader = BufReader::new(reader);
-
+fn replace_first_line(mut reader: impl BufRead, new_first_line: &str) -> io::Result<impl Read> {
     let mut discarded = Password::default();
-    buf_reader.read_line(&mut discarded)?;
+    reader.read_line(&mut discarded)?;
 
     let mut replacement = Password::from(new_first_line.to_string());
     if !new_first_line.ends_with('\n') {
         replacement.push('\n');
     }
 
-    let new_reader = Cursor::new(replacement).chain(buf_reader);
+    let new_reader = Cursor::new(replacement).chain(reader);
 
     Ok(new_reader)
 }
