@@ -109,19 +109,10 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     {
         File::open(parent)?.sync_all()
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        // Windows needs FILE_FLAG_BACKUP_SEMANTICS to open a directory handle for sync.
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)?
-            .sync_all()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
+        // FlushFileBuffers on a directory handle needs write access and fails with
+        // access denied on a read-only handle; NTFS journals directory metadata itself.
         let _ = parent;
         Ok(())
     }
@@ -235,6 +226,14 @@ mod tests {
         contender.try_lock().unwrap();
         drop(contender);
         std::fs::remove_file(lock_path).unwrap();
+    }
+
+    #[test]
+    fn parent_directory_sync_succeeds() {
+        let path = std::env::temp_dir().join(format!("pswd-sync-test-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        sync_parent_directory(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
