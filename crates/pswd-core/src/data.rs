@@ -171,17 +171,7 @@ impl<B: StorageBackend> DataReader<'_, B> {
     fn load_chunk(&mut self) -> Result<()> {
         let remaining = self.length - self.read;
         let chunk_len = remaining.min(CHUNK_SIZE as u64) as usize;
-        let stored_offset = self
-            .offset
-            .checked_add(NONCE_PREFIX_LEN as u64)
-            .and_then(|offset| {
-                self.chunk_index
-                    .checked_mul((CHUNK_SIZE + TAG_LEN) as u64)
-                    .and_then(|delta| offset.checked_add(delta))
-            })
-            .ok_or_else(invalid_data)?;
         let mut encrypted = vec![0; chunk_len + TAG_LEN];
-        self.backend.seek(SeekFrom::Start(stored_offset))?;
         self.backend.read_exact(&mut encrypted).map_err(map_eof)?;
 
         let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
