@@ -77,6 +77,9 @@ pub(crate) enum Commands {
         force: bool,
     },
 
+    /// Open an existing entry in $EDITOR and save the changes.
+    Edit { name: String },
+
     /// Remove existing password or directory, optionally forcefully.
     #[command(name = "rm", aliases=["remove", "delete"])]
     Remove {

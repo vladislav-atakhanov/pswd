@@ -8,9 +8,11 @@ mod init;
 mod utils;
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, Error, ErrorKind, IsTerminal, Read, Result, Write},
     num::NonZeroUsize,
+    path::PathBuf,
+    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,8 +20,8 @@ use args::PswdArgs;
 use clap::Parser;
 use pswd_core::{PassName, Password, Storage};
 use utils::{
-    display_name, is_storage_name, lock_storage, lock_storage_shared, open, open_write,
-    storage_name, storage_password,
+    create_private_new, display_name, is_storage_name, lock_storage, lock_storage_shared, open,
+    open_write, storage_name, storage_password,
 };
 
 fn main() {
@@ -181,6 +183,14 @@ fn run() -> Result<()> {
             storage.insert(&name, &mut content.as_bytes(), now)?;
             Ok(())
         }
+
+        Edit { name } => {
+            let name = storage_name(&name);
+            let master = storage_password(&args.path)?;
+            let _lock = lock_storage(&args.path)?;
+            let mut storage = open_write(&args.path, &master)?;
+            edit_entry(&mut storage, &name)
+        }
         Info => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;
@@ -254,6 +264,78 @@ fn already_exists<T>(name: &str) -> Result<T> {
     ))
 }
 
+/// Removes the temporary editor file when it goes out of scope, so no
+/// plaintext lingers in /tmp after the edit finishes (or fails).
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Opens an existing entry in `$EDITOR` and replaces its contents with the
+/// result. Exits without changes if the editor aborts or writes nothing new.
+fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
+    let mut current = storage.read(name)?;
+    let mut content = Vec::new();
+    current.read_to_end(&mut content)?;
+
+    let editor = std::env::var_os("EDITOR").ok_or_else(|| {
+        Error::new(
+            ErrorKind::NotFound,
+            "EDITOR environment variable is not set",
+        )
+    })?;
+    let editor_str = editor.to_string_lossy();
+    let mut parts = editor_str.split_whitespace();
+    let editor_cmd = parts
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "EDITOR is empty"))?;
+
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    let temp_path =
+        std::env::temp_dir().join(format!(".pswd-edit-{}-{}", std::process::id(), safe_name));
+    let _temp = TempFile(temp_path.clone());
+
+    {
+        let mut file = create_private_new(&temp_path)?;
+        file.write_all(&content)?;
+    }
+
+    let mut command = Command::new(editor_cmd);
+    for arg in parts {
+        command.arg(arg);
+    }
+    command.arg(&temp_path);
+
+    let status = command
+        .status()
+        .map_err(|e| Error::new(ErrorKind::Other, format!("failed to run editor: {e}")))?;
+    if !status.success() {
+        return Err(Error::new(
+            ErrorKind::Other,
+            "editor exited with non-zero status; changes discarded",
+        ));
+    }
+
+    let mut new_content = Vec::new();
+    File::open(&temp_path)?.read_to_end(&mut new_content)?;
+
+    if new_content == content {
+        return Ok(()); // no changes: keep storage untouched
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?;
+    storage.insert(name, &mut new_content.as_slice(), now)?;
+    Ok(())
+}
+
 fn trim_line_ending(line: &mut Password) {
     if line.ends_with('\n') {
         line.pop();
@@ -285,4 +367,102 @@ fn read_insert_content(name: &str, multiline: bool) -> Result<Password> {
     stdin.lock().read_line(&mut content)?;
     trim_line_ending(&mut content);
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pswd_core::KdfParameters;
+    use std::path::PathBuf;
+
+    const TEST_KDF: KdfParameters = KdfParameters {
+        memory_cost: 8,
+        time_cost: 1,
+        parallelism: 1,
+    };
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pswd-edit-test-{}-{}", std::process::id(), name))
+    }
+
+    fn temp_editor_script(script: &str, unique: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pswd-edit-editor-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn make_storage(path: &PathBuf, content: &[u8]) -> Storage<File> {
+        let _ = fs::remove_file(path);
+        let mut storage =
+            Storage::init_with_kdf_parameters(File::create_new(path).unwrap(), "master", TEST_KDF)
+                .unwrap();
+        storage
+            .insert(
+                "test.txt",
+                &mut content.to_vec().as_slice(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
+            )
+            .unwrap();
+        storage
+    }
+
+    fn read_entry(storage: &mut Storage<File>) -> Vec<u8> {
+        let mut reader = storage.read("test.txt").unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn edit_entry_saves_changes_and_skips_noops_and_aborts() {
+        let vault = temp_path("vault.pswd");
+        let editor_ok = temp_editor_script("#!/bin/sh\nprintf 'changed\\n' > \"$1\"\n", "ok.sh");
+        let editor_noop = temp_editor_script("#!/bin/sh\nexit 0\n", "noop.sh");
+        let editor_fail = temp_editor_script(
+            "#!/bin/sh\nprintf 'changed\\n' > \"$1\"\nexit 1\n",
+            "fail.sh",
+        );
+
+        let mut storage = make_storage(&vault, b"original\n");
+
+        // Editor rewrites the file: changes are saved.
+        unsafe { std::env::set_var("EDITOR", &editor_ok) };
+        edit_entry(&mut storage, "test.txt").unwrap();
+        assert_eq!(read_entry(&mut storage), b"changed\n");
+
+        // Editor leaves the file alone: no-op, entry still valid.
+        unsafe { std::env::set_var("EDITOR", &editor_noop) };
+        edit_entry(&mut storage, "test.txt").unwrap();
+        assert_eq!(read_entry(&mut storage), b"changed\n");
+
+        // Editor aborts: error, and the entry is untouched.
+        unsafe { std::env::set_var("EDITOR", &editor_fail) };
+        assert!(edit_entry(&mut storage, "test.txt").is_err());
+        assert_eq!(read_entry(&mut storage), b"changed\n");
+
+        let _ = fs::remove_file(&vault);
+        let _ = fs::remove_file(&editor_ok);
+        let _ = fs::remove_file(&editor_noop);
+        let _ = fs::remove_file(&editor_fail);
+    }
+
+    #[test]
+    fn edit_entry_rejects_missing_entry() {
+        let vault = temp_path("vault-missing.pswd");
+        let mut storage = make_storage(&vault, b"original\n");
+        unsafe { std::env::set_var("EDITOR", "true") };
+        let err = edit_entry(&mut storage, "missing.txt").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let _ = fs::remove_file(&vault);
+    }
 }
