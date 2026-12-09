@@ -191,8 +191,30 @@ fn run() -> Result<()> {
         }
 
         Edit { name } => {
-            let name = storage_name(&name);
             let master = storage_password(&args.path)?;
+            let name = if let Some(name) = name {
+                storage_name(&name)
+            } else {
+                // Read candidates, then release the lock while fzf is interactive.
+                // Empty names still open fzf so the user can type a new name.
+                let names: Vec<String> = {
+                    let _lock = lock_storage_shared(&args.path)?;
+                    let mut storage = open(&args.path, &master)?;
+                    storage
+                        .search("")?
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .filter(|name| is_storage_name(name.as_str()))
+                        .map(|name| display_name(name.as_str()).to_owned())
+                        .collect()
+                };
+                match fzf::pick_or_new(&names)? {
+                    fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => {
+                        storage_name(&selected)
+                    }
+                    fzf::Pick::Cancelled => return Ok(()),
+                }
+            };
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             edit_entry(&mut storage, &name)
@@ -300,12 +322,19 @@ fn resolve_editor(
     None
 }
 
-/// Opens an existing entry in `$EDITOR` and replaces its contents with the
-/// result. Exits without changes if the editor aborts or writes nothing new.
+/// Opens an entry in `$EDITOR` and replaces its contents with the result,
+/// creating the entry if it does not exist yet. Exits without changes if the
+/// editor aborts or writes nothing new.
 fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
-    let mut current = storage.read(name)?;
-    let mut content = Vec::new();
-    current.read_to_end(&mut content)?;
+    let (content, existed) = match storage.read(name) {
+        Ok(mut current) => {
+            let mut content = Vec::new();
+            current.read_to_end(&mut content)?;
+            (content, true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => return Err(e),
+    };
 
     let editor = resolve_editor(
         std::env::var_os("VISUAL"),
@@ -365,7 +394,11 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(Error::other)?;
     storage.insert(name, &mut new_content.as_slice(), now)?;
-    eprintln!("{} updated", display_name(name));
+    if existed {
+        eprintln!("{} updated", display_name(name));
+    } else {
+        eprintln!("{} created", display_name(name));
+    }
     Ok(())
 }
 
@@ -449,8 +482,8 @@ mod tests {
         storage
     }
 
-    fn read_entry(storage: &mut Storage<File>) -> Vec<u8> {
-        let mut reader = storage.read("test.txt").unwrap();
+    fn read_entry(storage: &mut Storage<File>, name: &str) -> Vec<u8> {
+        let mut reader = storage.read(name).unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         out
@@ -500,32 +533,32 @@ mod tests {
         // Editor rewrites the file: changes are saved.
         unsafe { std::env::set_var("EDITOR", &editor_ok) };
         edit_entry(&mut storage, "test.txt").unwrap();
-        assert_eq!(read_entry(&mut storage), b"changed\n");
+        assert_eq!(read_entry(&mut storage, "test.txt"), b"changed\n");
 
         // Editor leaves the file alone: no-op, entry still valid.
         unsafe { std::env::set_var("EDITOR", &editor_noop) };
         edit_entry(&mut storage, "test.txt").unwrap();
-        assert_eq!(read_entry(&mut storage), b"changed\n");
+        assert_eq!(read_entry(&mut storage, "test.txt"), b"changed\n");
 
         // Editor aborts: error, and the entry is untouched.
         unsafe { std::env::set_var("EDITOR", &editor_fail) };
         assert!(edit_entry(&mut storage, "test.txt").is_err());
-        assert_eq!(read_entry(&mut storage), b"changed\n");
+        assert_eq!(read_entry(&mut storage, "test.txt"), b"changed\n");
+
+        // Missing entry with content written by the editor: created.
+        unsafe { std::env::set_var("EDITOR", &editor_ok) };
+        edit_entry(&mut storage, "brand-new.txt").unwrap();
+        assert!(storage.exists("brand-new.txt").unwrap());
+        assert_eq!(read_entry(&mut storage, "brand-new.txt"), b"changed\n");
+
+        // Missing entry left empty by the editor: nothing created.
+        unsafe { std::env::set_var("EDITOR", &editor_noop) };
+        edit_entry(&mut storage, "never-created.txt").unwrap();
+        assert!(!storage.exists("never-created.txt").unwrap());
 
         let _ = fs::remove_file(&vault);
         let _ = fs::remove_file(&editor_ok);
         let _ = fs::remove_file(&editor_noop);
         let _ = fs::remove_file(&editor_fail);
-    }
-
-    #[test]
-    fn edit_entry_rejects_missing_entry() {
-        let vault = temp_path("vault-missing.pswd");
-        let mut storage = make_storage(&vault, b"original\n");
-        // Errors at storage.read before editor resolution; setting EDITOR
-        // here would only race edit_entry_saves_changes_* running in parallel.
-        let err = edit_entry(&mut storage, "missing.txt").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-        let _ = fs::remove_file(&vault);
     }
 }

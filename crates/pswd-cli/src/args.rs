@@ -77,8 +77,8 @@ pub(crate) enum Commands {
         force: bool,
     },
 
-    /// Open an existing entry in $VISUAL/$EDITOR and save the changes.
-    Edit { name: String },
+    /// Open an entry in $VISUAL/$EDITOR; pick with fzf or create it when nothing matches.
+    Edit { name: Option<String> },
 
     /// Remove existing password or directory, optionally forcefully.
     #[command(name = "rm", aliases=["remove", "delete"])]
@@ -156,5 +156,18 @@ mod tests {
 
         let args = PswdArgs::try_parse_from(["pswd", "show", "--yes"]).unwrap();
         assert!(matches!(args.command, Commands::Show { yes: true, .. }));
+    }
+
+    #[test]
+    fn edit_parses_optional_name() {
+        use crate::args::Commands;
+        let args = PswdArgs::try_parse_from(["pswd", "edit"]).unwrap();
+        assert!(matches!(args.command, Commands::Edit { name: None }));
+
+        let args = PswdArgs::try_parse_from(["pswd", "edit", "mail"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Commands::Edit { name: Some(name) } if name == "mail"
+        ));
     }
 }
