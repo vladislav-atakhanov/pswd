@@ -41,14 +41,14 @@ fn run() -> Result<()> {
             let _lock = lock_storage_shared(&args.path)?;
             let mut storage = open(&args.path, &master)?;
             let target = target.unwrap_or_default();
-            let names: Vec<_> = storage
-                .search(&target)?
-                .into_iter()
-                .filter(|(name, _)| is_storage_name(name.as_str()))
-                .collect();
-            let count = names.len();
-            for (name, _) in &names {
+            let mut count = 0;
+            for entry in storage.search_iter(&target)? {
+                let (name, _) = entry?;
+                if !is_storage_name(name.as_str()) {
+                    continue;
+                }
                 println!("{}", display_name(name.as_str()));
+                count += 1;
             }
             if count > 0 {
                 return Ok(());

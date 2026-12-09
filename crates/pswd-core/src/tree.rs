@@ -739,61 +739,84 @@ pub(crate) fn scan_prefix<B: StorageBackend>(
     root: u64,
     query: &str,
 ) -> Result<Vec<TreeEntry>> {
-    let prefix = query.to_lowercase();
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
-    walk_prefix(
-        backend,
-        page_store,
-        root,
-        &prefix,
-        &mut seen,
-        &mut |entry| results.push(entry.clone()),
-    )?;
-    Ok(results)
+    scan_prefix_iter(backend, page_store.clone(), root, query).collect()
 }
 
-/// Starts at the child that can contain `prefix`, then visits later keys only
-/// until the sorted keys can no longer match it.
-fn walk_prefix<B: StorageBackend>(
-    backend: &mut B,
-    page_store: &PageStore,
-    offset: u64,
-    prefix: &str,
-    seen: &mut HashSet<u64>,
-    visit: &mut dyn FnMut(&TreeEntry),
-) -> Result<bool> {
-    if offset == 0 {
-        return Ok(true);
+/// Lazily walks the tree from the child that can contain `prefix`, holding one
+/// leaf at a time, until the sorted keys can no longer match it.
+pub(crate) fn scan_prefix_iter<'a, B: StorageBackend>(
+    backend: &'a mut B,
+    page_store: PageStore,
+    root: u64,
+    query: &str,
+) -> PrefixScan<'a, B> {
+    PrefixScan {
+        backend,
+        page_store,
+        prefix: query.to_lowercase(),
+        seen: HashSet::new(),
+        stack: if root == 0 { Vec::new() } else { vec![root] },
+        leaf: Vec::new().into_iter(),
+        done: false,
     }
-    if !seen.insert(offset) {
-        return Err(invalid_node());
-    }
-    match read_node(backend, page_store, offset)? {
-        Node::Leaf(leaf) => {
-            for entry in &leaf.entries {
+}
+
+pub(crate) struct PrefixScan<'a, B: StorageBackend> {
+    backend: &'a mut B,
+    page_store: PageStore,
+    prefix: String,
+    seen: HashSet<u64>,
+    stack: Vec<u64>,
+    leaf: std::vec::IntoIter<TreeEntry>,
+    done: bool,
+}
+
+impl<B: StorageBackend> Iterator for PrefixScan<'_, B> {
+    type Item = Result<TreeEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done {
+                return None;
+            }
+            if let Some(entry) = self.leaf.next() {
                 let key = entry.name.normalized();
-                if key < prefix {
+                if key < self.prefix.as_str() {
                     continue;
                 }
-                if !key.starts_with(prefix) {
-                    return Ok(false);
+                if !key.starts_with(self.prefix.as_str()) {
+                    self.done = true;
+                    return None;
                 }
-                visit(entry);
+                return Some(Ok(entry));
             }
-        }
-        Node::Internal(node) => {
-            let start = node
-                .separators
-                .partition_point(|separator| separator.as_str() <= prefix);
-            for child in &node.children[start..] {
-                if !walk_prefix(backend, page_store, *child, prefix, seen, visit)? {
-                    return Ok(false);
+            let Some(offset) = self.stack.pop() else {
+                self.done = true;
+                return None;
+            };
+            if offset == 0 {
+                continue;
+            }
+            if !self.seen.insert(offset) {
+                self.done = true;
+                return Some(Err(invalid_node()));
+            }
+            match read_node(&mut *self.backend, &self.page_store, offset) {
+                Ok(Node::Leaf(leaf)) => self.leaf = leaf.entries.into_iter(),
+                Ok(Node::Internal(node)) => {
+                    let start = node
+                        .separators
+                        .partition_point(|separator| separator.as_str() <= self.prefix.as_str());
+                    self.stack
+                        .extend(node.children[start..].iter().rev().copied());
+                }
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
                 }
             }
         }
     }
-    Ok(true)
 }
 
 /// Walks leaves in key order through the tree (not the leaf links), validating
@@ -1730,6 +1753,43 @@ mod tests {
                 .keys()
                 .filter(|key| key.starts_with("key-1"))
                 .count()
+        );
+    }
+
+    #[test]
+    fn scan_prefix_iter_yields_matches_lazily_in_order() {
+        let (mut backend, mut store) = store();
+        let mut root = 0;
+        let mut expected = Vec::new();
+        for index in 0..20 {
+            let name = format!("Key-{index:02}");
+            root = upsert_at(
+                &mut backend,
+                &mut store,
+                root,
+                GENERATION,
+                entry(&name, index),
+            )
+            .unwrap();
+            expected.push(name.to_lowercase());
+        }
+        expected.sort();
+
+        let got: Vec<_> = scan_prefix_iter(&mut backend, store.clone(), root, "key-")
+            .map(|entry| entry.unwrap().name.normalized().to_owned())
+            .collect();
+        assert_eq!(got, expected);
+
+        let first: Vec<_> = scan_prefix_iter(&mut backend, store.clone(), root, "key-")
+            .take(3)
+            .map(|entry| entry.unwrap().name.normalized().to_owned())
+            .collect();
+        assert_eq!(first, expected[..3]);
+
+        assert!(
+            scan_prefix_iter(&mut backend, store, root, "zzz")
+                .next()
+                .is_none()
         );
     }
 }

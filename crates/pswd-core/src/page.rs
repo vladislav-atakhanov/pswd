@@ -42,6 +42,7 @@ impl PageKind {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PageStore {
     tree_key: Zeroizing<[u8; 32]>,
     next_offset: u64,

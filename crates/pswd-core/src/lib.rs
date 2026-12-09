@@ -381,18 +381,25 @@ impl<B: StorageBackend> Storage<B> {
     }
 
     pub fn search(&mut self, query: &str) -> Result<Vec<(PassName, Duration)>> {
+        self.search_iter(query)?.collect()
+    }
+
+    /// Lazily yields matching entries in key order, one tree leaf at a time.
+    pub fn search_iter(
+        &mut self,
+        query: &str,
+    ) -> Result<impl Iterator<Item = Result<(PassName, Duration)>> + '_> {
         let root = self.root();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         Ok(
-            tree::scan_prefix(&mut self.backend, &page_store, root, query)?
-                .into_iter()
-                .map(|entry| {
+            tree::scan_prefix_iter(&mut self.backend, page_store, root, query).map(|entry| {
+                entry.map(|entry| {
                     (
                         entry.name,
                         Duration::from_secs(u64::from(entry.modified_at) * 60),
                     )
                 })
-                .collect(),
+            }),
         )
     }
 
