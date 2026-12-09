@@ -86,13 +86,18 @@ pub enum Pick {
 /// Runs fzf with `--print-query` and `--expect=ctrl-x,ctrl-o`: Enter selects the
 /// highlighted entry, Ctrl-X accepts the typed query as a new name even when
 /// it fuzzy-matches an existing one, Ctrl-O opens storage-wide actions.
-pub fn pick_or_new(candidates: &[String], prompt: Option<&str>) -> io::Result<Pick> {
+pub fn pick_or_new(
+    candidates: &[String],
+    prompt: Option<&str>,
+    garbage_percent: u64,
+) -> io::Result<Pick> {
+    let header = format!("{HINT_PICK_OR_NEW} · Garbage: {garbage_percent}%");
     let (code, stdout) = run_fzf(
         candidates,
         true,
         prompt,
         Some("ctrl-x,ctrl-o"),
-        Some(HINT_PICK_OR_NEW),
+        Some(&header),
         true,
     )?;
     Ok(parse_pick(&stdout, code))

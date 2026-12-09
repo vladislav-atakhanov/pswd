@@ -123,18 +123,28 @@ fn run() -> Result<()> {
     }
 }
 
-fn storage_info(path: &StoragePath, master: &Password) -> Result<()> {
+fn storage_usage(path: &StoragePath, master: &Password) -> Result<(u64, u64)> {
     let _lock = lock_storage_shared(path)?;
     let mut storage = open(path, master)?;
     let file_size = std::fs::metadata(path.as_ref())?.len();
-    let live = storage.live_bytes()?;
-    let garbage = file_size.saturating_sub(live);
-    let percent = if file_size == 0 {
+    let garbage = file_size.saturating_sub(storage.live_bytes()?);
+    Ok((garbage, file_size))
+}
+
+fn percent(part: u64, total: u64) -> u64 {
+    if total == 0 {
         0
     } else {
-        (garbage as u128 * 100 / file_size as u128) as u64
-    };
-    println!("Garbage: {garbage} / {file_size} ({percent}%)");
+        (part as u128 * 100 / total as u128) as u64
+    }
+}
+
+fn storage_info(path: &StoragePath, master: &Password) -> Result<()> {
+    let (garbage, file_size) = storage_usage(path, master)?;
+    println!(
+        "Garbage: {garbage} / {file_size} ({}%)",
+        percent(garbage, file_size)
+    );
     Ok(())
 }
 
@@ -351,14 +361,12 @@ const BANNER: &str = r#"                              '||
 
 const STORAGE_COMPACT: &str = "Compact storage";
 const STORAGE_CHANGE_MASTER: &str = "Change master password";
-const STORAGE_INFO: &str = "Storage info";
 const STORAGE_RECOVER: &str = "Recover previous snapshot";
 
 fn storage_actions(path: &StoragePath, master: &Password) -> Result<()> {
     let actions = [
         STORAGE_COMPACT,
         STORAGE_CHANGE_MASTER,
-        STORAGE_INFO,
         STORAGE_RECOVER,
         ACTION_CANCEL,
     ]
@@ -372,7 +380,6 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<()> {
             compact::compact_with(path, master)
         }
         STORAGE_CHANGE_MASTER => init::init(path),
-        STORAGE_INFO => storage_info(path, master),
         STORAGE_RECOVER => compact::recover(path),
         _ => Ok(()),
     }
@@ -394,7 +401,9 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(Error::other)?;
     let candidates = entry_candidates(&entries, now);
-    let picked = match fzf::pick_or_new(&candidates, Some("Entry: "))? {
+    let (garbage, file_size) = storage_usage(path, &master)?;
+    let picked = match fzf::pick_or_new(&candidates, Some("Entry: "), percent(garbage, file_size))?
+    {
         fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
         fzf::Pick::StorageActions => return storage_actions(path, &master),
         fzf::Pick::Cancelled => return Ok(()),
@@ -729,6 +738,15 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn percent_handles_empty_storage_and_rounds_down() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(0, 100), 0);
+        assert_eq!(percent(1, 2), 50);
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(100, 100), 100);
     }
 
     #[test]
