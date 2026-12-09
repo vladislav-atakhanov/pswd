@@ -1,6 +1,6 @@
 use std::{
     fs::OpenOptions,
-    io::{Error, Result},
+    io::{Error, ErrorKind, Result},
     path::PathBuf,
 };
 
@@ -65,6 +65,13 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         );
         let master = get_master_password(&msg, "Repeat password: ")?;
         let _lock = lock_storage(storage_path)?;
+        // Another process may have created the storage while we prompted.
+        if std::fs::exists(storage_path.as_ref())? {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} already exists", colors::path(storage_path)),
+            ));
+        }
         let file = create_private_new(storage_path.as_ref())?;
         let storage = Storage::init(file, &master);
         if let Err(e) = storage {
