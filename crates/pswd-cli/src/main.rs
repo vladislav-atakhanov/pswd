@@ -274,6 +274,26 @@ impl Drop for TempFile {
     }
 }
 
+fn resolve_editor(
+    visual: Option<std::ffi::OsString>,
+    editor: Option<std::ffi::OsString>,
+    default_editor: Option<&str>,
+) -> Option<String> {
+    for candidate in [
+        visual.map(|s| s.to_string_lossy().into_owned()),
+        editor.map(|s| s.to_string_lossy().into_owned()),
+        default_editor.map(str::to_owned),
+    ] {
+        if let Some(candidate) = candidate {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Opens an existing entry in `$EDITOR` and replaces its contents with the
 /// result. Exits without changes if the editor aborts or writes nothing new.
 fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
@@ -281,17 +301,22 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
     let mut content = Vec::new();
     current.read_to_end(&mut content)?;
 
-    let editor = std::env::var_os("EDITOR").ok_or_else(|| {
+    let editor = resolve_editor(
+        std::env::var_os("VISUAL"),
+        std::env::var_os("EDITOR"),
+        #[cfg(windows)]
+        Some("notepad.exe"),
+        #[cfg(not(windows))]
+        None,
+    )
+    .ok_or_else(|| {
         Error::new(
             ErrorKind::NotFound,
-            "EDITOR environment variable is not set",
+            "`VISUAL` or `EDITOR` environment variable is not set",
         )
     })?;
-    let editor_str = editor.to_string_lossy();
-    let mut parts = editor_str.split_whitespace();
-    let editor_cmd = parts
-        .next()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "EDITOR is empty"))?;
+    let mut parts = editor.split_whitespace();
+    let editor_cmd = parts.next().expect("resolve_editor guarantees non-empty");
 
     let safe_name: String = name
         .chars()
@@ -424,7 +449,36 @@ mod tests {
     }
 
     #[test]
+    fn resolve_editor_prefers_visual_then_editor_then_default() {
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+
+        // VISUAL beats EDITOR.
+        assert_eq!(
+            resolve_editor(some("visual"), some("editor"), None),
+            Some("visual".to_string())
+        );
+        // Whitespace-only VISUAL falls through to EDITOR.
+        assert_eq!(
+            resolve_editor(some("  \t "), some("editor"), None),
+            Some("editor".to_string())
+        );
+        // Empty EDITOR falls through to the default.
+        assert_eq!(
+            resolve_editor(None, some(""), Some("notepad.exe")),
+            Some("notepad.exe".to_string())
+        );
+        // Both empty and no default: no editor.
+        assert_eq!(resolve_editor(some(""), some("  "), None), None);
+        // Both empty with a default: the default.
+        assert_eq!(
+            resolve_editor(some("  "), some(""), Some("notepad.exe")),
+            Some("notepad.exe".to_string())
+        );
+    }
+
+    #[test]
     fn edit_entry_saves_changes_and_skips_noops_and_aborts() {
+        unsafe { std::env::remove_var("VISUAL") };
         let vault = temp_path("vault.pswd");
         let editor_ok = temp_editor_script("#!/bin/sh\nprintf 'changed\\n' > \"$1\"\n", "ok.sh");
         let editor_noop = temp_editor_script("#!/bin/sh\nexit 0\n", "noop.sh");
@@ -460,7 +514,8 @@ mod tests {
     fn edit_entry_rejects_missing_entry() {
         let vault = temp_path("vault-missing.pswd");
         let mut storage = make_storage(&vault, b"original\n");
-        unsafe { std::env::set_var("EDITOR", "true") };
+        // Errors at storage.read before editor resolution; setting EDITOR
+        // here would only race edit_entry_saves_changes_* running in parallel.
         let err = edit_entry(&mut storage, "missing.txt").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         let _ = fs::remove_file(&vault);
