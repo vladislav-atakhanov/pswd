@@ -3,11 +3,16 @@ use std::{
     process::{Command, Stdio},
 };
 
+const HINT_PICK: &str = "Enter select · Esc cancel · type to filter";
+
+const HINT_PICK_OR_NEW: &str = "Enter open · Ctrl-X new · Esc cancel · type to filter";
+
 fn run_fzf(
     candidates: &[String],
     print_query: bool,
     prompt: Option<&str>,
     expect: Option<&str>,
+    header: Option<&str>,
 ) -> io::Result<(Option<i32>, String)> {
     let mut command = Command::new("fzf");
     if print_query {
@@ -18,6 +23,9 @@ fn run_fzf(
     }
     if let Some(prompt) = prompt {
         command.arg(format!("--prompt={prompt}"));
+    }
+    if let Some(header) = header {
+        command.arg(format!("--header={header}"));
     }
     let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
@@ -55,7 +63,7 @@ fn run_fzf(
 /// Runs fzf over the candidates and returns the chosen one.
 /// `None` means cancelled (Esc/Ctrl-C) or nothing matched.
 pub fn pick(candidates: &[String], prompt: Option<&str>) -> io::Result<Option<String>> {
-    let (code, stdout) = run_fzf(candidates, false, prompt, None)?;
+    let (code, stdout) = run_fzf(candidates, false, prompt, None, Some(HINT_PICK))?;
     match code {
         Some(0) => Ok(Some(stdout.trim_end_matches(['\n', '\r']).to_owned())),
         _ => Ok(None),
@@ -69,11 +77,17 @@ pub enum Pick {
     Cancelled,
 }
 
-/// Runs fzf with `--print-query` and `--expect=ctrl-n`: Enter selects the
-/// highlighted entry, Ctrl-N accepts the typed query as a new name even when
+/// Runs fzf with `--print-query` and `--expect=ctrl-x`: Enter selects the
+/// highlighted entry, Ctrl-X accepts the typed query as a new name even when
 /// it fuzzy-matches an existing one.
 pub fn pick_or_new(candidates: &[String], prompt: Option<&str>) -> io::Result<Pick> {
-    let (code, stdout) = run_fzf(candidates, true, prompt, Some("ctrl-n"))?;
+    let (code, stdout) = run_fzf(
+        candidates,
+        true,
+        prompt,
+        Some("ctrl-x"),
+        Some(HINT_PICK_OR_NEW),
+    )?;
     Ok(parse_pick(&stdout, code))
 }
 
@@ -82,7 +96,7 @@ fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
     let query = lines.next().unwrap_or("").trim();
     let key = lines.next().unwrap_or("").trim();
     let selected = lines.next().unwrap_or("").trim();
-    if key == "ctrl-n" {
+    if key == "ctrl-x" {
         return if query.is_empty() {
             Pick::Cancelled
         } else {
@@ -112,7 +126,7 @@ fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pick, parse_pick};
+    use super::{HINT_PICK, HINT_PICK_OR_NEW, Pick, parse_pick};
 
     #[test]
     fn parse_pick_exit0_query_and_selection_selects() {
@@ -154,16 +168,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_pick_ctrl_n_accepts_query_over_selection() {
-        // "mai" fuzzy-matches "mail", but Ctrl-N means: create "mai".
+    fn parse_pick_ctrl_x_accepts_query_over_selection() {
+        // "mai" fuzzy-matches "mail", but Ctrl-X means: create "mai".
         assert_eq!(
-            parse_pick("mai\nctrl-n\nmail\n", Some(0)),
+            parse_pick("mai\nctrl-x\nmail\n", Some(0)),
             Pick::New("mai".to_owned())
         );
     }
 
     #[test]
-    fn parse_pick_ctrl_n_empty_query_is_cancelled() {
-        assert_eq!(parse_pick("\nctrl-n\nmail\n", Some(0)), Pick::Cancelled);
+    fn parse_pick_ctrl_x_empty_query_is_cancelled() {
+        assert_eq!(parse_pick("\nctrl-x\nmail\n", Some(0)), Pick::Cancelled);
+    }
+
+    #[test]
+    fn hints_mention_their_keys() {
+        assert!(HINT_PICK_OR_NEW.to_ascii_lowercase().contains("ctrl-x"));
+        assert!(HINT_PICK.contains("Esc"));
     }
 }

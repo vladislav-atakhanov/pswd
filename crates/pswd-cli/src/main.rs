@@ -296,11 +296,23 @@ fn actions_for(exists: bool) -> Vec<String> {
     }
 }
 
+const BANNER: &str = r#"                              '||
+... ...   .... ... ... ...  .. ||
+ ||'  || ||. '  ||  ||  | .'  '||
+ ||    | . '|..  ||| |||  |.   ||
+ ||...'  |'..|'   |   |   '|..'||.
+ ||
+''''"#;
+
 fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     if !io::stdin().is_terminal() {
         return Err(Error::other(
             "interactive mode requires a terminal; use a subcommand (e.g. `pswd show`)",
         ));
+    }
+    if io::stderr().is_terminal() {
+        use colored::Colorize;
+        eprintln!("{}", BANNER.cyan());
     }
     let master = storage_password(path)?;
     let names = list_entry_names(path, &master)?;
