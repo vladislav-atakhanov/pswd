@@ -230,6 +230,7 @@ fn show_entry(
     display_entry(&mut storage, name, clip, timeout)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_entry(
     path: &StoragePath,
     master: &Password,
@@ -596,12 +597,13 @@ fn resolve_editor(
         visual.map(|s| s.to_string_lossy().into_owned()),
         editor.map(|s| s.to_string_lossy().into_owned()),
         default_editor.map(str::to_owned),
-    ] {
-        if let Some(candidate) = candidate {
-            let trimmed = candidate.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
@@ -659,10 +661,9 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
 
     let status = command
         .status()
-        .map_err(|e| Error::new(ErrorKind::Other, format!("failed to run editor: {e}")))?;
+        .map_err(|e| Error::other(format!("failed to run editor: {e}")))?;
     if !status.success() {
-        return Err(Error::new(
-            ErrorKind::Other,
+        return Err(Error::other(
             "editor exited with non-zero status; changes discarded",
         ));
     }
