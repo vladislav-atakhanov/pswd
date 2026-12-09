@@ -413,6 +413,37 @@ mod tests {
     }
 
     #[test]
+    fn tampered_prefix_first_chunk_and_truncation_are_rejected() {
+        let mut backend = backend();
+        let record = write(&mut backend, &KEY, b"secret").unwrap();
+        let start = record.offset as usize;
+        for byte in [
+            0,
+            NONCE_PREFIX_LEN - 1,
+            NONCE_PREFIX_LEN,
+            NONCE_PREFIX_LEN + 5,
+            NONCE_PREFIX_LEN + 5 + TAG_LEN - 1,
+        ] {
+            let mut bytes = backend.get_ref().clone();
+            bytes[start + byte] ^= 1;
+            let mut tampered = std::io::Cursor::new(bytes);
+            let result = read(&mut tampered, &KEY, record.offset, record.length)
+                .and_then(|mut reader| reader.read_to_end(&mut Vec::new()));
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+
+        let cut = backend.len().unwrap() - 1;
+        let mut truncated = std::io::Cursor::new(backend.get_ref()[..cut as usize].to_vec());
+        assert_eq!(
+            read(&mut truncated, &KEY, record.offset, record.length)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn wrong_offset_and_length_are_rejected() {
         let mut backend = backend();
         let record = write(&mut backend, &KEY, b"payload").unwrap();
