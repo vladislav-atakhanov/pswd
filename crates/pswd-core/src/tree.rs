@@ -758,7 +758,11 @@ pub(crate) fn scan_prefix_iter<'a, B: StorageBackend>(
         file_len,
         page_bytes: 0,
         previous: None,
-        stack: if root == 0 { Vec::new() } else { vec![(root, 1)] },
+        stack: if root == 0 {
+            Vec::new()
+        } else {
+            vec![(root, 1)]
+        },
         leaf: Vec::new().into_iter(),
         done: false,
     })
@@ -786,7 +790,11 @@ impl<B: StorageBackend> Iterator for PrefixScan<'_, B> {
             }
             if let Some(entry) = self.leaf.next() {
                 let key = entry.name.normalized();
-                if self.previous.as_deref().is_some_and(|previous| previous >= key) {
+                if self
+                    .previous
+                    .as_deref()
+                    .is_some_and(|previous| previous >= key)
+                {
                     self.done = true;
                     return Some(Err(invalid_node()));
                 }
@@ -1915,7 +1923,8 @@ mod tests {
         assert_eq!(first, expected[..3]);
 
         assert!(
-            scan_prefix_iter(&mut backend, store, root, "zzz").unwrap()
+            scan_prefix_iter(&mut backend, store, root, "zzz")
+                .unwrap()
                 .next()
                 .is_none()
         );
