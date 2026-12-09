@@ -467,6 +467,26 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     interactive_session(&path, timeout, master, footer)
 }
 
+/// Drops ANSI colors and trims surrounding whitespace: the interactive footer
+/// is plain text, while one-shot output stays colored.
+fn footer_text(message: &str) -> String {
+    let mut plain = String::with_capacity(message.len());
+    let mut chars = message.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain.trim().to_owned()
+}
+
 fn interactive_session(
     path: &StoragePath,
     timeout: u64,
@@ -474,7 +494,7 @@ fn interactive_session(
     footer: Option<String>,
 ) -> Result<()> {
     let mut master = Some(master);
-    let mut footer = footer;
+    let mut footer = footer.map(|message| footer_text(&message));
     loop {
         if master.is_none() {
             master = Some(storage_password(path)?);
@@ -494,7 +514,7 @@ fn interactive_session(
             fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
             fzf::Pick::StorageActions => {
                 let (lock, message) = storage_actions(path, master.as_ref().unwrap())?;
-                footer = message;
+                footer = message.map(|message| footer_text(&message));
                 if lock {
                     master = None;
                 }
@@ -604,8 +624,8 @@ fn interactive_session(
             }
         })();
         match result {
-            Ok(message) => footer = message,
-            Err(e) => footer = Some(format!("Error: {e}")),
+            Ok(message) => footer = message.map(|message| footer_text(&message)),
+            Err(e) => footer = Some(footer_text(&format!("Error: {e}"))),
         }
     }
 }
@@ -966,6 +986,15 @@ mod tests {
                 "unexpected {unexpected}"
             );
         }
+    }
+
+    #[test]
+    fn footer_text_strips_colors_and_trims_only_the_ends() {
+        assert_eq!(
+            footer_text("\x1b[32m  hello world \n\n hello  \x1b[0m\n"),
+            "hello world \n\n hello"
+        );
+        assert_eq!(footer_text("\x1b[32m\x1b[0m"), "");
     }
 
     #[test]
