@@ -1,5 +1,5 @@
 use std::{
-    io::{Cursor, Error, ErrorKind, Read, Result, SeekFrom},
+    io::{Error, ErrorKind, Read, Result, SeekFrom},
     time::Duration,
 };
 
@@ -14,11 +14,12 @@ mod tree;
 use crate::{commit::CommitRecord, header::Header};
 use backend::StorageBackend;
 use commit::CommitSlot;
+pub use data::DataReader;
 pub use header::KdfParameters;
 pub(crate) use page::{DATA_START, MAX_PLAINTEXT, PAGE_SIZE, PageKind, PageStore};
 pub use pass_name::PassName;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 pub type Password = Zeroizing<String>;
 
 /// Reads one commit slot, treating corrupt or truncated data as absent.
@@ -226,12 +227,13 @@ impl<B: StorageBackend> Storage<B> {
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         tree::live_bytes(&mut self.backend, &page_store, root)?;
         for entry in tree::scan_prefix(&mut self.backend, &page_store, root, "")? {
-            data::read(
+            let mut reader = data::read(
                 &mut self.backend,
                 &self.header.vault_key,
                 entry.offset,
                 entry.length,
             )?;
+            std::io::copy(&mut reader, &mut std::io::sink())?;
         }
         Ok(())
     }
@@ -257,7 +259,7 @@ impl<B: StorageBackend> Storage<B> {
         tree::lookup(&mut self.backend, &page_store, root, name)
     }
 
-    fn read_entry(&mut self, entry: &tree::TreeEntry) -> Result<Zeroizing<Vec<u8>>> {
+    fn read_entry(&mut self, entry: &tree::TreeEntry) -> Result<DataReader<'_, B>> {
         data::read(
             &mut self.backend,
             &self.header.vault_key,
@@ -281,11 +283,61 @@ impl<B: StorageBackend> Storage<B> {
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
         let mut content = Zeroizing::new(Vec::new());
         reader.read_to_end(&mut content)?;
+        self.insert_content(name, content, modified_at)
+    }
+
+    /// Replaces the first line of an entry and stores the updated content.
+    pub fn replace_first_line(
+        &mut self,
+        name: &str,
+        first_line: &str,
+        since_epoch: Duration,
+    ) -> Result<()> {
+        self.ensure_commit_healthy()?;
+        let modified_at = u32::try_from(since_epoch.as_secs() / 60)
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
+        let entry = self
+            .entry(name)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
+        let mut content = Zeroizing::new(Vec::new());
+        self.read_entry(&entry)?.read_to_end(&mut content)?;
+
+        let old_prefix_len = content
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(content.len(), |index| index + 1);
+        let replacement = first_line.as_bytes();
+        let replacement_len = replacement.len() + usize::from(!first_line.ends_with('\n'));
+        let tail_len = content.len() - old_prefix_len;
+        let new_len = replacement_len + tail_len;
+        if new_len > content.len() {
+            content.resize(new_len, 0);
+        }
+        content.copy_within(old_prefix_len..old_prefix_len + tail_len, replacement_len);
+        content[..replacement.len()].copy_from_slice(replacement);
+        if replacement_len > replacement.len() {
+            content[replacement.len()] = b'\n';
+        }
+        content[new_len..].zeroize();
+        content.truncate(new_len);
+        self.insert_content(name, content, modified_at)
+    }
+
+    fn insert_content(
+        &mut self,
+        name: &str,
+        content: Zeroizing<Vec<u8>>,
+        modified_at: u32,
+    ) -> Result<()> {
         let existing = self.entry(name)?;
         if let Some(entry) = &existing
             && entry.name.as_str() == name
             && entry.modified_at == modified_at
-            && self.read_entry(entry)?.as_slice() == content.as_slice()
+            && {
+                let mut existing = Zeroizing::new(Vec::new());
+                self.read_entry(entry)?.read_to_end(&mut existing)?;
+                existing.as_slice() == content.as_slice()
+            }
         {
             return Ok(());
         }
@@ -343,11 +395,11 @@ impl<B: StorageBackend> Storage<B> {
         )
     }
 
-    pub fn read(&mut self, name: &str) -> Result<Cursor<Zeroizing<Vec<u8>>>> {
+    pub fn read(&mut self, name: &str) -> Result<DataReader<'_, B>> {
         let entry = self
             .entry(name)?
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
-        Ok(Cursor::new(self.read_entry(&entry)?))
+        self.read_entry(&entry)
     }
 
     pub fn remove(&mut self, name: &str) -> Result<()> {
@@ -427,7 +479,9 @@ pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
         let entry = src
             .entry(name.as_str())?
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
-        let content = data::read_with_key(&mut src.backend, &src_key, entry.offset, entry.length)?;
+        let mut content = Zeroizing::new(Vec::new());
+        data::read_with_key(&mut src.backend, &src_key, entry.offset, entry.length)?
+            .read_to_end(&mut content)?;
         let data = data::write_with_key(&mut dst.backend, &dst_key, &content)?;
         let modified_at = u32::try_from(modified_at.as_secs() / 60)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "timestamp overflow"))?;
@@ -699,6 +753,32 @@ mod tests {
         let mut storage = storage;
         assert_eq!(read_to_string(storage.read("alpha").unwrap()), "secret");
         assert_eq!(storage.generation(), 1);
+    }
+
+    #[test]
+    fn replace_first_line_preserves_tail_and_newline_behavior() {
+        for (original, replacement, expected) in [
+            (b"old\ntail\n".as_slice(), "new", b"new\ntail\n".as_slice()),
+            (b"old\ntail".as_slice(), "new\n", b"new\ntail".as_slice()),
+            (b"old".as_slice(), "new", b"new\n".as_slice()),
+            (b"".as_slice(), "new", b"new\n".as_slice()),
+        ] {
+            let mut storage = new_vault();
+            let mut original = original;
+            storage
+                .insert("alpha", &mut original, Duration::ZERO)
+                .unwrap();
+            storage
+                .replace_first_line("alpha", replacement, Duration::ZERO)
+                .unwrap();
+            let mut actual = Vec::new();
+            storage
+                .read("alpha")
+                .unwrap()
+                .read_to_end(&mut actual)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

@@ -850,8 +850,7 @@ pub(crate) fn live_bytes<B: StorageBackend>(
         &mut previous,
         &mut |entry| {
             if entry.length != 0 {
-                // nonce (24) + ciphertext (length) + tag (16)
-                data_bytes = data_bytes.saturating_add(entry.length.saturating_add(24 + 16));
+                data_bytes = data_bytes.saturating_add(crate::data::stored_len(entry.length));
             }
         },
     )?;

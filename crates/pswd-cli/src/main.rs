@@ -9,7 +9,7 @@ mod utils;
 
 use std::{
     fs::File,
-    io::{self, BufRead, Cursor, Error, ErrorKind, IsTerminal, Read, Result, Write},
+    io::{self, BufRead, Error, ErrorKind, IsTerminal, Read, Result, Write},
     num::NonZeroUsize,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -145,8 +145,7 @@ fn run() -> Result<()> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(Error::other)?;
             if exists {
-                let mut reader = replace_first_line(storage.read(&name)?, &password)?;
-                storage.insert(&name, &mut reader, now)?;
+                storage.replace_first_line(&name, &password, now)?;
             } else {
                 let mut content = password.clone();
                 content.push('\n');
@@ -282,18 +281,4 @@ fn read_insert_content(name: &str, multiline: bool) -> Result<Password> {
     stdin.lock().read_line(&mut content)?;
     trim_line_ending(&mut content);
     Ok(content)
-}
-
-fn replace_first_line(mut reader: impl BufRead, new_first_line: &str) -> io::Result<impl Read> {
-    let mut discarded = Password::default();
-    reader.read_line(&mut discarded)?;
-
-    let mut replacement = Password::from(new_first_line.to_string());
-    if !new_first_line.ends_with('\n') {
-        replacement.push('\n');
-    }
-
-    let new_reader = Cursor::new(replacement).chain(reader);
-
-    Ok(new_reader)
 }

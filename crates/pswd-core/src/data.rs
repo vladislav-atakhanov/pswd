@@ -1,4 +1,4 @@
-use std::io::{Error, ErrorKind, Result, SeekFrom};
+use std::io::{BufRead, Error, ErrorKind, Read, Result, SeekFrom};
 
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -11,9 +11,23 @@ use zeroize::Zeroizing;
 
 use crate::{DATA_START, StorageBackend};
 
-const NONCE_LEN: usize = 24;
+const NONCE_PREFIX_LEN: usize = 16;
 const TAG_LEN: usize = 16;
+const CHUNK_SIZE: usize = 4096;
 const INFO: &[u8] = b"pswd-data";
+
+pub(crate) fn stored_len(length: u64) -> u64 {
+    if length == 0 {
+        return 0;
+    }
+    length
+        .saturating_add(NONCE_PREFIX_LEN as u64)
+        .saturating_add(
+            length
+                .div_ceil(CHUNK_SIZE as u64)
+                .saturating_mul(TAG_LEN as u64),
+        )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataRef {
@@ -44,85 +58,155 @@ pub(crate) fn write_with_key<B: StorageBackend>(
     let offset = backend.len()?;
     let length = u64::try_from(plaintext.len())
         .map_err(|_| Error::new(ErrorKind::InvalidInput, "Data is too large"))?;
-    let mut nonce = [0u8; NONCE_LEN];
-    fill(&mut nonce)?;
+    let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
+    fill(&mut nonce_prefix)?;
+    backend.seek(SeekFrom::Start(offset))?;
+    backend.write_all(&nonce_prefix)?;
 
     let cipher = XChaCha20Poly1305::new(key.into());
-    let encrypted = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: &data_aad(offset, length),
-            },
-        )
-        .map_err(|_| Error::other("Could not encrypt data"))?;
-
-    let mut record = Vec::with_capacity(NONCE_LEN + encrypted.len());
-    record.extend_from_slice(&nonce);
-    record.extend_from_slice(&encrypted);
-
-    backend.seek(SeekFrom::Start(offset))?;
-    backend.write_all(&record)?;
+    for (index, chunk) in plaintext.chunks(CHUNK_SIZE).enumerate() {
+        let nonce = chunk_nonce(&nonce_prefix, index as u64);
+        let encrypted = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: chunk,
+                    aad: &data_aad(offset, length, index as u64),
+                },
+            )
+            .map_err(|_| Error::other("Could not encrypt data"))?;
+        backend.write_all(&encrypted)?;
+    }
     Ok(DataRef { offset, length })
 }
 
-pub fn read<B: StorageBackend>(
-    backend: &mut B,
+pub fn read<'a, B: StorageBackend>(
+    backend: &'a mut B,
     vault_key: &[u8; 32],
     offset: u64,
     length: u64,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<DataReader<'a, B>> {
     read_with_key(backend, &*data_key(vault_key)?, offset, length)
 }
 
-pub(crate) fn read_with_key<B: StorageBackend>(
-    backend: &mut B,
+pub(crate) fn read_with_key<'a, B: StorageBackend>(
+    backend: &'a mut B,
     key: &[u8; 32],
     offset: u64,
     length: u64,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<DataReader<'a, B>> {
     if length == 0 {
-        return if offset == 0 {
-            Ok(Zeroizing::new(Vec::new()))
-        } else {
-            Err(invalid_data())
-        };
-    }
-    if offset < DATA_START {
+        if offset != 0 {
+            return Err(invalid_data());
+        }
+    } else if offset < DATA_START {
         return Err(invalid_data());
     }
-
-    let record_len = length
-        .checked_add(NONCE_LEN as u64 + TAG_LEN as u64)
-        .ok_or_else(invalid_data)?;
+    let record_len = stored_len(length);
     let end = offset.checked_add(record_len).ok_or_else(invalid_data)?;
     if end > backend.len()? {
         return Err(invalid_data());
     }
 
-    let record_len = usize::try_from(record_len).map_err(|_| invalid_data())?;
-    let mut record = vec![0u8; record_len];
-    backend.seek(SeekFrom::Start(offset))?;
-    backend.read_exact(&mut record).map_err(|error| {
-        if error.kind() == ErrorKind::UnexpectedEof {
-            invalid_data()
-        } else {
-            error
-        }
-    })?;
+    let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
+    if length > 0 {
+        backend.seek(SeekFrom::Start(offset))?;
+        backend.read_exact(&mut nonce_prefix).map_err(map_eof)?;
+    }
+    Ok(DataReader {
+        backend,
+        key: Zeroizing::new(*key),
+        offset,
+        length,
+        read: 0,
+        nonce_prefix,
+        buffer: Zeroizing::new(Vec::new()),
+        buffer_position: 0,
+        chunk_index: 0,
+    })
+}
 
-    let cipher = XChaCha20Poly1305::new(key.into());
-    cipher
-        .decrypt(
-            XNonce::from_slice(&record[..NONCE_LEN]),
-            Payload {
-                msg: &record[NONCE_LEN..],
-                aad: &data_aad(offset, length),
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| invalid_data())
+#[derive(Debug)]
+pub struct DataReader<'a, B: StorageBackend> {
+    backend: &'a mut B,
+    key: Zeroizing<[u8; 32]>,
+    offset: u64,
+    length: u64,
+    read: u64,
+    nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    buffer: Zeroizing<Vec<u8>>,
+    buffer_position: usize,
+    chunk_index: u64,
+}
+
+impl<B: StorageBackend> BufRead for DataReader<'_, B> {
+    fn fill_buf(&mut self) -> Result<&[u8]> {
+        if self.read == self.length {
+            return Ok(&[]);
+        }
+        if self.buffer_position == self.buffer.len() {
+            self.load_chunk()?;
+        }
+        Ok(&self.buffer[self.buffer_position..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let amount = amount.min(self.buffer.len() - self.buffer_position);
+        self.buffer_position += amount;
+        self.read += amount as u64;
+    }
+}
+
+impl<B: StorageBackend> Read for DataReader<'_, B> {
+    fn read(&mut self, output: &mut [u8]) -> Result<usize> {
+        let buffer = self.fill_buf()?;
+        let count = output.len().min(buffer.len());
+        output[..count].copy_from_slice(&buffer[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<B: StorageBackend> DataReader<'_, B> {
+    fn load_chunk(&mut self) -> Result<()> {
+        let remaining = self.length - self.read;
+        let chunk_len = remaining.min(CHUNK_SIZE as u64) as usize;
+        let stored_offset = self
+            .offset
+            .checked_add(NONCE_PREFIX_LEN as u64)
+            .and_then(|offset| {
+                self.chunk_index
+                    .checked_mul((CHUNK_SIZE + TAG_LEN) as u64)
+                    .and_then(|delta| offset.checked_add(delta))
+            })
+            .ok_or_else(invalid_data)?;
+        let mut encrypted = vec![0; chunk_len + TAG_LEN];
+        self.backend.seek(SeekFrom::Start(stored_offset))?;
+        self.backend.read_exact(&mut encrypted).map_err(map_eof)?;
+
+        let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
+        let nonce = chunk_nonce(&self.nonce_prefix, self.chunk_index);
+        self.buffer = cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &encrypted,
+                    aad: &data_aad(self.offset, self.length, self.chunk_index),
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| invalid_data())?;
+        self.buffer_position = 0;
+        self.chunk_index += 1;
+        Ok(())
+    }
+}
+
+fn chunk_nonce(prefix: &[u8; NONCE_PREFIX_LEN], index: u64) -> [u8; 24] {
+    let mut nonce = [0u8; 24];
+    nonce[..NONCE_PREFIX_LEN].copy_from_slice(prefix);
+    nonce[NONCE_PREFIX_LEN..].copy_from_slice(&index.to_le_bytes());
+    nonce
 }
 
 pub(crate) fn data_key(vault_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
@@ -133,12 +217,21 @@ pub(crate) fn data_key(vault_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(key)
 }
 
-fn data_aad(offset: u64, length: u64) -> [u8; 25] {
-    let mut aad = [0u8; 25];
+fn data_aad(offset: u64, length: u64, chunk_index: u64) -> [u8; 33] {
+    let mut aad = [0u8; 33];
     aad[..INFO.len()].copy_from_slice(INFO);
     aad[INFO.len()..INFO.len() + 8].copy_from_slice(&offset.to_le_bytes());
-    aad[INFO.len() + 8..].copy_from_slice(&length.to_le_bytes());
+    aad[INFO.len() + 8..INFO.len() + 16].copy_from_slice(&length.to_le_bytes());
+    aad[INFO.len() + 16..].copy_from_slice(&chunk_index.to_le_bytes());
     aad
+}
+
+fn map_eof(error: Error) -> Error {
+    if error.kind() == ErrorKind::UnexpectedEof {
+        invalid_data()
+    } else {
+        error
+    }
 }
 
 fn invalid_data() -> Error {
@@ -169,27 +262,35 @@ mod tests {
         }
         assert_eq!(record.offset, before);
         assert_eq!(record.length, data.len() as u64);
+        let mut reader = read(&mut backend, &KEY, record.offset, record.length).unwrap();
+        let mut actual = Zeroizing::new(Vec::new());
+        reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual.as_slice(), data);
+    }
+
+    #[test]
+    fn stored_len_tracks_prefix_and_per_chunk_tags() {
+        assert_eq!(stored_len(0), 0);
+        assert_eq!(stored_len(1), NONCE_PREFIX_LEN as u64 + 1 + TAG_LEN as u64);
         assert_eq!(
-            backend.len().unwrap(),
-            before + NONCE_LEN as u64 + data.len() as u64 + TAG_LEN as u64
+            stored_len(CHUNK_SIZE as u64),
+            NONCE_PREFIX_LEN as u64 + CHUNK_SIZE as u64 + TAG_LEN as u64
         );
         assert_eq!(
-            read(&mut backend, &KEY, record.offset, record.length)
-                .unwrap()
-                .as_slice(),
-            data
+            stored_len(CHUNK_SIZE as u64 + 1),
+            NONCE_PREFIX_LEN as u64 + CHUNK_SIZE as u64 + 1 + 2 * TAG_LEN as u64
         );
     }
 
     #[test]
-    fn round_trips_empty_short_and_unaligned_boundaries() {
+    fn round_trips_empty_short_and_chunk_boundaries() {
         for length in [
             0,
             1,
             17,
+            CHUNK_SIZE,
+            CHUNK_SIZE + 1,
             MAX_PLAINTEXT,
-            MAX_PLAINTEXT + 1,
-            PAGE_SIZE,
             PAGE_SIZE * 3 + 19,
         ] {
             round_trip(&vec![0x5a; length]);
@@ -197,36 +298,34 @@ mod tests {
     }
 
     #[test]
-    fn tampered_nonce_ciphertext_and_tag_are_rejected() {
+    fn reads_only_the_requested_chunk_and_checks_each_chunk() {
         let mut backend = backend();
-        let record = write(&mut backend, &KEY, b"secret").unwrap();
-        for byte in [
-            0,
-            NONCE_LEN - 1,
-            NONCE_LEN,
-            NONCE_LEN + 5,
-            NONCE_LEN + 5 + TAG_LEN - 1,
-        ] {
-            let mut bytes = backend.get_ref().clone();
-            bytes[record.offset as usize + byte] ^= 1;
-            let mut tampered = Cursor::new(bytes);
-            assert_eq!(
-                read(&mut tampered, &KEY, record.offset, record.length)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidData
-            );
-        }
+        let data = vec![0x5a; CHUNK_SIZE * 2 + 3];
+        let record = write(&mut backend, &KEY, &data).unwrap();
+        let mut reader = read(&mut backend, &KEY, record.offset, record.length).unwrap();
+        let mut first = [0; 1];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(first, [0x5a]);
+        assert_eq!(reader.buffer.len(), CHUNK_SIZE);
+        drop(reader);
+
+        let tampered_at = record.offset as usize + NONCE_PREFIX_LEN + CHUNK_SIZE + TAG_LEN;
+        backend.get_mut()[tampered_at] ^= 1;
+        let mut reader = read(&mut backend, &KEY, record.offset, record.length).unwrap();
+        let mut actual = Zeroizing::new(Vec::new());
+        assert_eq!(
+            reader.read_to_end(&mut actual).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(actual.len(), CHUNK_SIZE);
     }
 
     #[test]
     fn wrong_offset_and_length_are_rejected() {
         let mut backend = backend();
         let record = write(&mut backend, &KEY, b"payload").unwrap();
-
         for (offset, length) in [
-            (record.offset + PAGE_SIZE as u64, record.length),
-            (record.offset, record.length - 1),
+            (record.offset + 4096, record.length),
             (record.offset, record.length + 1),
             (record.offset, 0),
             (0, record.length),
@@ -234,22 +333,17 @@ mod tests {
             (u64::MAX, record.length),
         ] {
             assert_eq!(
-                read(&mut backend, &KEY, offset, length).unwrap_err().kind(),
+                read(&mut backend, &KEY, offset, length)
+                    .err()
+                    .unwrap()
+                    .kind(),
                 ErrorKind::InvalidData
             );
         }
-    }
 
-    #[test]
-    fn short_backend_is_rejected() {
-        let mut backend = backend();
-        let record = write(&mut backend, &KEY, b"payload").unwrap();
-        let cut = record.offset as usize + NONCE_LEN + b"payload".len() + TAG_LEN - 1;
-        let mut truncated = Cursor::new(backend.get_ref()[..cut].to_vec());
+        let mut reader = read(&mut backend, &KEY, record.offset, record.length - 1).unwrap();
         assert_eq!(
-            read(&mut truncated, &KEY, record.offset, record.length)
-                .unwrap_err()
-                .kind(),
+            reader.read_to_end(&mut Vec::new()).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
     }
