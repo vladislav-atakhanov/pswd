@@ -25,6 +25,10 @@ use utils::{
 };
 
 fn main() {
+    // Windows consoles only interpret ANSI color codes with virtual terminal
+    // processing enabled; `colored` does not enable it on its own.
+    #[cfg(windows)]
+    colored::control::set_virtual_terminal(true).ok();
     if let Err(e) = run() {
         eprintln!("Error: {e}");
         std::process::exit(1)
