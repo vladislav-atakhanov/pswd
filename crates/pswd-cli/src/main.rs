@@ -133,9 +133,8 @@ fn run() -> Result<()> {
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            if !clip && !yes && !confirm_display(display_name(&name))? {
-                return Ok(());
-            }
+            // Declining only suppresses printing; the password is still generated and stored.
+            let show = clip || yes || confirm_display(display_name(&name))?;
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             let exists = storage.exists(&name)?;
@@ -156,11 +155,18 @@ fn run() -> Result<()> {
             if clip {
                 clipboard::copy(display_name(&name), &password, args.timeout)
             } else {
-                println!(
-                    "The generated password for {} is: {}",
-                    colors::password(display_name(&name)),
-                    colors::data(&password)
-                );
+                if show {
+                    println!(
+                        "The generated password for {} is: {}",
+                        colors::password(display_name(&name)),
+                        colors::data(&password)
+                    );
+                } else {
+                    println!(
+                        "The generated password for {} was saved.",
+                        colors::password(display_name(&name))
+                    );
+                }
                 Ok(())
             }
         }
