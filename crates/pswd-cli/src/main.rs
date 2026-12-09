@@ -399,7 +399,29 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         use colored::Colorize;
         eprintln!("{}", BANNER.cyan());
     }
-    let master = storage_password(path)?;
+    let path = if fs::exists(path.as_ref())? {
+        path.clone()
+    } else {
+        let mut target = path.clone();
+        eprint!("Storage path [{}]: ", colors::path(path));
+        io::stderr().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let input = input.trim();
+        if !input.is_empty() {
+            target = input.parse().unwrap();
+        }
+        target
+    };
+    let master = if fs::exists(path.as_ref())? {
+        storage_password(&path)?
+    } else {
+        init::create_new(&path)?
+    };
+    interactive_session(&path, timeout, master)
+}
+
+fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Result<()> {
     let entries = list_entries(path, &master)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

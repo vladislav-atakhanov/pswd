@@ -59,28 +59,35 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
         }
         sync_parent_directory(storage_path.as_ref())?;
     } else {
-        let msg = format!(
-            "Password for new storage at {}: ",
-            colors::path(storage_path)
-        );
-        let master = get_master_password(&msg, "Repeat password: ")?;
-        let _lock = lock_storage(storage_path)?;
-        // Another process may have created the storage while we prompted.
-        if std::fs::exists(storage_path.as_ref())? {
-            return Err(Error::new(
-                ErrorKind::AlreadyExists,
-                format!("{} already exists", colors::path(storage_path)),
-            ));
-        }
-        let file = create_private_new(storage_path.as_ref())?;
-        let storage = Storage::init(file, &master);
-        if let Err(e) = storage {
-            let _ = std::fs::remove_file(storage_path.as_ref());
-            return Err(e);
-        }
-        let _storage = storage?;
-        sync_parent_directory(storage_path.as_ref())?;
-        println!("New storage initialized at {}", colors::path(storage_path))
+        create_new(storage_path)?;
     };
     Ok(())
+}
+
+/// Prompts for a master password and creates a new storage, returning the
+/// password so an interactive session can continue without asking again.
+pub fn create_new(storage_path: &StoragePath) -> Result<Password> {
+    let msg = format!(
+        "Password for new storage at {}: ",
+        colors::path(storage_path)
+    );
+    let master = get_master_password(&msg, "Repeat password: ")?;
+    let _lock = lock_storage(storage_path)?;
+    // Another process may have created the storage while we prompted.
+    if std::fs::exists(storage_path.as_ref())? {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} already exists", colors::path(storage_path)),
+        ));
+    }
+    let file = create_private_new(storage_path.as_ref())?;
+    let storage = Storage::init(file, &master);
+    if let Err(e) = storage {
+        let _ = std::fs::remove_file(storage_path.as_ref());
+        return Err(e);
+    }
+    let _storage = storage?;
+    sync_parent_directory(storage_path.as_ref())?;
+    println!("New storage initialized at {}", colors::path(storage_path));
+    Ok(master)
 }
