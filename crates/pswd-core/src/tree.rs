@@ -739,7 +739,7 @@ pub(crate) fn scan_prefix<B: StorageBackend>(
     root: u64,
     query: &str,
 ) -> Result<Vec<TreeEntry>> {
-    scan_prefix_iter(backend, page_store.clone(), root, query).collect()
+    scan_prefix_iter(backend, page_store.clone(), root, query)?.collect()
 }
 
 /// Lazily walks the tree from the child that can contain `prefix`, holding one
@@ -749,24 +749,29 @@ pub(crate) fn scan_prefix_iter<'a, B: StorageBackend>(
     page_store: PageStore,
     root: u64,
     query: &str,
-) -> PrefixScan<'a, B> {
-    PrefixScan {
+) -> Result<PrefixScan<'a, B>> {
+    let file_len = backend.len()?;
+    Ok(PrefixScan {
         backend,
         page_store,
         prefix: query.to_lowercase(),
-        seen: HashSet::new(),
-        stack: if root == 0 { Vec::new() } else { vec![root] },
+        file_len,
+        page_bytes: 0,
+        previous: None,
+        stack: if root == 0 { Vec::new() } else { vec![(root, 1)] },
         leaf: Vec::new().into_iter(),
         done: false,
-    }
+    })
 }
 
 pub(crate) struct PrefixScan<'a, B: StorageBackend> {
     backend: &'a mut B,
     page_store: PageStore,
     prefix: String,
-    seen: HashSet<u64>,
-    stack: Vec<u64>,
+    file_len: u64,
+    page_bytes: u64,
+    previous: Option<String>,
+    stack: Vec<(u64, usize)>,
     leaf: std::vec::IntoIter<TreeEntry>,
     done: bool,
 }
@@ -781,6 +786,11 @@ impl<B: StorageBackend> Iterator for PrefixScan<'_, B> {
             }
             if let Some(entry) = self.leaf.next() {
                 let key = entry.name.normalized();
+                if self.previous.as_deref().is_some_and(|previous| previous >= key) {
+                    self.done = true;
+                    return Some(Err(invalid_node()));
+                }
+                self.previous = Some(key.to_owned());
                 if key < self.prefix.as_str() {
                     continue;
                 }
@@ -790,25 +800,43 @@ impl<B: StorageBackend> Iterator for PrefixScan<'_, B> {
                 }
                 return Some(Ok(entry));
             }
-            let Some(offset) = self.stack.pop() else {
+            let Some((offset, depth)) = self.stack.pop() else {
                 self.done = true;
                 return None;
             };
             if offset == 0 {
                 continue;
             }
-            if !self.seen.insert(offset) {
+            if depth > MAX_TREE_DEPTH {
                 self.done = true;
                 return Some(Err(invalid_node()));
             }
+            let page_len = match self.page_store.stored_len(&mut *self.backend, offset) {
+                Ok(page_len) => page_len,
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            };
+            self.page_bytes = match self.page_bytes.checked_add(page_len) {
+                Some(total) if total <= self.file_len => total,
+                _ => {
+                    self.done = true;
+                    return Some(Err(invalid_node()));
+                }
+            };
             match read_node(&mut *self.backend, &self.page_store, offset) {
                 Ok(Node::Leaf(leaf)) => self.leaf = leaf.entries.into_iter(),
                 Ok(Node::Internal(node)) => {
                     let start = node
                         .separators
                         .partition_point(|separator| separator.as_str() <= self.prefix.as_str());
-                    self.stack
-                        .extend(node.children[start..].iter().rev().copied());
+                    self.stack.extend(
+                        node.children[start..]
+                            .iter()
+                            .rev()
+                            .map(|&child| (child, depth + 1)),
+                    );
                 }
                 Err(error) => {
                     self.done = true;
@@ -1874,18 +1902,20 @@ mod tests {
         expected.sort();
 
         let got: Vec<_> = scan_prefix_iter(&mut backend, store.clone(), root, "key-")
+            .unwrap()
             .map(|entry| entry.unwrap().name.normalized().to_owned())
             .collect();
         assert_eq!(got, expected);
 
         let first: Vec<_> = scan_prefix_iter(&mut backend, store.clone(), root, "key-")
+            .unwrap()
             .take(3)
             .map(|entry| entry.unwrap().name.normalized().to_owned())
             .collect();
         assert_eq!(first, expected[..3]);
 
         assert!(
-            scan_prefix_iter(&mut backend, store, root, "zzz")
+            scan_prefix_iter(&mut backend, store, root, "zzz").unwrap()
                 .next()
                 .is_none()
         );

@@ -392,7 +392,7 @@ impl<B: StorageBackend> Storage<B> {
         let root = self.root();
         let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         Ok(
-            tree::scan_prefix_iter(&mut self.backend, page_store, root, query).map(|entry| {
+            tree::scan_prefix_iter(&mut self.backend, page_store, root, query)?.map(|entry| {
                 entry.map(|entry| {
                     (
                         entry.name,
