@@ -19,7 +19,7 @@ pub use header::KdfParameters;
 pub(crate) use page::{DATA_START, MAX_PLAINTEXT, PAGE_SIZE, PageKind, PageStore};
 pub use pass_name::PassName;
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;
 
 /// Reads one commit slot, treating corrupt or truncated data as absent.
@@ -297,29 +297,17 @@ impl<B: StorageBackend> Storage<B> {
         let entry = self
             .entry(name)?
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "Not found"))?;
-        let mut content = Zeroizing::new(Vec::new());
-        self.read_entry(&entry)?.read_to_end(&mut content)?;
-
-        let old_prefix_len = content
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(content.len(), |index| index + 1);
-        let replacement = first_line.as_bytes();
-        let replacement_len = replacement.len() + usize::from(!first_line.ends_with('\n'));
-        let tail_len = content.len() - old_prefix_len;
-        let new_len = replacement_len + tail_len;
-        if new_len > content.len() {
-            content.resize(new_len, 0);
-        }
-        content.copy_within(old_prefix_len..old_prefix_len + tail_len, replacement_len);
-        content[..replacement.len()].copy_from_slice(replacement);
-        if replacement_len > replacement.len() {
-            content[replacement.len()] = b'\n';
-        }
-        content[new_len..].zeroize();
-        content.truncate(new_len);
-        let mut input = content.as_slice();
-        self.insert_reader(name, &mut input, modified_at)
+        let rollback = self.backend.len()?;
+        let (data, content_hash) = data::write_replacing_first_line(
+            &mut self.backend,
+            &self.header.vault_key,
+            data::DataRef {
+                offset: entry.offset,
+                length: entry.length,
+            },
+            first_line.as_bytes(),
+        )?;
+        self.finish_insert(name, data, content_hash, modified_at, rollback)
     }
 
     fn insert_reader(
@@ -331,6 +319,17 @@ impl<B: StorageBackend> Storage<B> {
         let rollback = self.backend.len()?;
         let (data, content_hash) =
             data::write_from_reader(&mut self.backend, &self.header.vault_key, reader)?;
+        self.finish_insert(name, data, content_hash, modified_at, rollback)
+    }
+
+    fn finish_insert(
+        &mut self,
+        name: &str,
+        data: data::DataRef,
+        content_hash: [u8; 32],
+        modified_at: u32,
+        rollback: u64,
+    ) -> Result<()> {
         let existing = self.entry(name)?;
         if let Some(entry) = &existing
             && entry.name.as_str() == name
@@ -780,6 +779,46 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn replace_first_line_streams_entries_across_chunk_boundaries() {
+        let tail = "t".repeat(PAGE_SIZE * 3 + 17);
+        let cases = [
+            (format!("old\n{tail}"), format!("new\n{tail}")),
+            (
+                format!("{}\ntail", "x".repeat(PAGE_SIZE * 2 + 5)),
+                "new\ntail".to_owned(),
+            ),
+            // Without a newline the whole old content is the first line.
+            ("x".repeat(PAGE_SIZE * 2 + 5), "new\n".to_owned()),
+        ];
+        for (original, expected) in cases {
+            let mut storage = new_vault();
+            storage
+                .insert("alpha", &mut original.as_bytes(), Duration::ZERO)
+                .unwrap();
+            storage
+                .replace_first_line("alpha", "new", Duration::ZERO)
+                .unwrap();
+            assert_eq!(read_to_string(storage.read("alpha").unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn replace_first_line_with_same_content_is_a_byte_for_byte_noop() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"old\ntail".as_slice(), Duration::ZERO)
+            .unwrap();
+        let bytes_before = into_bytes_ref(&storage);
+        let generation_before = storage.generation();
+        storage
+            .replace_first_line("alpha", "old", Duration::ZERO)
+            .unwrap();
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+        assert_eq!(read_to_string(storage.read("alpha").unwrap()), "old\ntail");
     }
 
     #[test]

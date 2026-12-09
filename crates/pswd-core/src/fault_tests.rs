@@ -264,6 +264,15 @@ fn replace_faults_leave_before_or_after() {
 }
 
 #[test]
+fn replace_first_line_faults_leave_before_or_after() {
+    check_scenario(
+        "replace first line",
+        |storage| put(storage, "alpha", b"old\ntail", 1).unwrap(),
+        |storage| storage.replace_first_line("alpha", "new", Duration::from_secs(60)),
+    );
+}
+
+#[test]
 fn remove_faults_leave_before_or_after() {
     check_scenario(
         "remove",
