@@ -6,8 +6,8 @@ use chacha20poly1305::{
 };
 use getrandom::fill;
 use hkdf::Hkdf;
-use sha2::Sha256;
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DATA_START, StorageBackend};
 
@@ -35,49 +35,115 @@ pub struct DataRef {
     pub length: u64,
 }
 
+#[cfg(test)]
 pub fn write<B: StorageBackend>(
     backend: &mut B,
     vault_key: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<DataRef> {
-    write_with_key(backend, &*data_key(vault_key)?, plaintext)
+    write_from_reader(backend, vault_key, &mut std::io::Cursor::new(plaintext))
+        .map(|(data, _)| data)
 }
 
-pub(crate) fn write_with_key<B: StorageBackend>(
+pub(crate) fn write_from_reader<B: StorageBackend>(
+    backend: &mut B,
+    vault_key: &[u8; 32],
+    reader: &mut impl Read,
+) -> Result<(DataRef, [u8; 32])> {
+    write_from_reader_with_key(backend, &*data_key(vault_key)?, reader)
+}
+
+pub(crate) fn hash_reader(reader: &mut impl Read) -> Result<(u64, [u8; 32])> {
+    let mut buffer = Zeroizing::new([0u8; CHUNK_SIZE]);
+    let mut hash = Sha256::new();
+    let mut length = 0u64;
+    loop {
+        let count = reader.read(&mut *buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        length = length
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Data is too large"))?;
+        buffer[..count].zeroize();
+    }
+    Ok((length, hash.finalize().into()))
+}
+
+pub(crate) fn write_from_reader_with_key<B: StorageBackend>(
     backend: &mut B,
     key: &[u8; 32],
-    plaintext: &[u8],
-) -> Result<DataRef> {
-    if plaintext.is_empty() {
-        return Ok(DataRef {
-            offset: 0,
-            length: 0,
-        });
-    }
-
+    reader: &mut impl Read,
+) -> Result<(DataRef, [u8; 32])> {
     let offset = backend.len()?;
-    let length = u64::try_from(plaintext.len())
-        .map_err(|_| Error::new(ErrorKind::InvalidInput, "Data is too large"))?;
     let mut nonce_prefix = [0u8; NONCE_PREFIX_LEN];
     fill(&mut nonce_prefix)?;
-    backend.seek(SeekFrom::Start(offset))?;
-    backend.write_all(&nonce_prefix)?;
+    let mut plaintext = Zeroizing::new([0u8; CHUNK_SIZE + 1]);
+    let mut carry = Zeroizing::new([0u8; 1]);
+    let mut has_carry = false;
+    let mut length = 0u64;
+    let mut chunk_index = 0u64;
+    let mut hash = Sha256::new();
 
+    backend.seek(SeekFrom::Start(offset))?;
     let cipher = XChaCha20Poly1305::new(key.into());
-    for (index, chunk) in plaintext.chunks(CHUNK_SIZE).enumerate() {
-        let nonce = chunk_nonce(&nonce_prefix, index as u64);
+    loop {
+        let mut chunk_len = usize::from(has_carry);
+        if has_carry {
+            plaintext[0] = carry[0];
+            carry.zeroize();
+            has_carry = false;
+        }
+        while chunk_len < CHUNK_SIZE + 1 {
+            let count = reader.read(&mut plaintext[chunk_len..])?;
+            if count == 0 {
+                break;
+            }
+            chunk_len += count;
+        }
+        if chunk_len == 0 {
+            break;
+        }
+        let is_final = chunk_len <= CHUNK_SIZE;
+        if !is_final {
+            carry[0] = plaintext[CHUNK_SIZE];
+            has_carry = true;
+            chunk_len = CHUNK_SIZE;
+        }
+        if chunk_index == 0 {
+            backend.write_all(&nonce_prefix)?;
+        }
+        hash.update(&plaintext[..chunk_len]);
+        length = length
+            .checked_add(chunk_len as u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Data is too large"))?;
+        let nonce = chunk_nonce(&nonce_prefix, chunk_index);
         let encrypted = cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: chunk,
-                    aad: &data_aad(offset, length, index as u64),
+                    msg: &plaintext[..chunk_len],
+                    aad: &data_aad(offset, chunk_index, chunk_len, is_final),
                 },
             )
             .map_err(|_| Error::other("Could not encrypt data"))?;
         backend.write_all(&encrypted)?;
+        plaintext.zeroize();
+        chunk_index = chunk_index
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Data is too large"))?;
     }
-    Ok(DataRef { offset, length })
+    if length == 0 {
+        return Ok((
+            DataRef {
+                offset: 0,
+                length: 0,
+            },
+            hash.finalize().into(),
+        ));
+    }
+    Ok((DataRef { offset, length }, hash.finalize().into()))
 }
 
 pub fn read<'a, B: StorageBackend>(
@@ -171,6 +237,7 @@ impl<B: StorageBackend> DataReader<'_, B> {
     fn load_chunk(&mut self) -> Result<()> {
         let remaining = self.length - self.read;
         let chunk_len = remaining.min(CHUNK_SIZE as u64) as usize;
+        let is_final = remaining <= CHUNK_SIZE as u64;
         let mut encrypted = vec![0; chunk_len + TAG_LEN];
         self.backend.read_exact(&mut encrypted).map_err(map_eof)?;
 
@@ -181,7 +248,7 @@ impl<B: StorageBackend> DataReader<'_, B> {
                 XNonce::from_slice(&nonce),
                 Payload {
                     msg: &encrypted,
-                    aad: &data_aad(self.offset, self.length, self.chunk_index),
+                    aad: &data_aad(self.offset, self.chunk_index, chunk_len, is_final),
                 },
             )
             .map(Zeroizing::new)
@@ -207,12 +274,13 @@ pub(crate) fn data_key(vault_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(key)
 }
 
-fn data_aad(offset: u64, length: u64, chunk_index: u64) -> [u8; 33] {
-    let mut aad = [0u8; 33];
+fn data_aad(offset: u64, chunk_index: u64, chunk_len: usize, is_final: bool) -> [u8; 30] {
+    let mut aad = [0u8; 30];
     aad[..INFO.len()].copy_from_slice(INFO);
     aad[INFO.len()..INFO.len() + 8].copy_from_slice(&offset.to_le_bytes());
-    aad[INFO.len() + 8..INFO.len() + 16].copy_from_slice(&length.to_le_bytes());
-    aad[INFO.len() + 16..].copy_from_slice(&chunk_index.to_le_bytes());
+    aad[INFO.len() + 8..INFO.len() + 16].copy_from_slice(&chunk_index.to_le_bytes());
+    aad[INFO.len() + 16..INFO.len() + 20].copy_from_slice(&(chunk_len as u32).to_le_bytes());
+    aad[INFO.len() + 20] = u8::from(is_final);
     aad
 }
 
@@ -231,9 +299,20 @@ fn invalid_data() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
 
     use crate::{MAX_PLAINTEXT, PAGE_SIZE};
+
+    struct ShortReader<'a>(&'a [u8]);
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> Result<usize> {
+            let count = output.len().min(self.0.len()).min(7);
+            output[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
 
     const KEY: [u8; 32] = [42; 32];
 
@@ -284,6 +363,29 @@ mod tests {
             PAGE_SIZE * 3 + 19,
         ] {
             round_trip(&vec![0x5a; length]);
+        }
+    }
+
+    #[test]
+    fn streams_short_reads_across_chunk_boundaries() {
+        for length in [
+            CHUNK_SIZE - 1,
+            CHUNK_SIZE,
+            CHUNK_SIZE + 1,
+            CHUNK_SIZE * 2 + 3,
+        ] {
+            let plaintext = vec![0x5a; length];
+            let mut backend = backend();
+            let (record, hash) =
+                write_from_reader(&mut backend, &KEY, &mut ShortReader(&plaintext)).unwrap();
+            assert_eq!(record.length, length as u64);
+            assert_eq!(hash, Sha256::digest(&plaintext).as_slice());
+            let mut actual = Zeroizing::new(Vec::new());
+            read(&mut backend, &KEY, record.offset, record.length)
+                .unwrap()
+                .read_to_end(&mut actual)
+                .unwrap();
+            assert_eq!(actual.as_slice(), plaintext);
         }
     }
 
