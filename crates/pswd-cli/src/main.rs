@@ -357,6 +357,7 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
     File::open(&temp_path)?.read_to_end(&mut new_content)?;
 
     if new_content == content {
+        eprintln!("{} unchanged", display_name(name));
         return Ok(()); // no changes: keep storage untouched
     }
 
@@ -364,6 +365,7 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(Error::other)?;
     storage.insert(name, &mut new_content.as_slice(), now)?;
+    eprintln!("{} updated", display_name(name));
     Ok(())
 }
 
