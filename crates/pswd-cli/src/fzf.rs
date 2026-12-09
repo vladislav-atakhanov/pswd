@@ -5,7 +5,8 @@ use std::{
 
 const HINT_PICK: &str = "Enter select · Esc cancel · type to filter";
 
-const HINT_PICK_OR_NEW: &str = "Enter open · Ctrl-X new · Ctrl-O storage actions · Esc cancel";
+const HINT_PICK_OR_NEW: &str =
+    "Enter open · Ctrl-X new · Ctrl-O storage actions · Esc lock · Ctrl-C quit";
 
 fn run_fzf(
     candidates: &[String],
@@ -80,12 +81,14 @@ pub enum Pick {
     Selected(String),
     New(String),
     StorageActions,
+    Lock,
     Cancelled,
 }
 
-/// Runs fzf with `--print-query` and `--expect=ctrl-x,ctrl-o`: Enter selects the
-/// highlighted entry, Ctrl-X accepts the typed query as a new name even when
-/// it fuzzy-matches an existing one, Ctrl-O opens storage-wide actions.
+/// Runs fzf with `--print-query` and `--expect=esc,ctrl-x,ctrl-o`: Enter selects
+/// the highlighted entry, Ctrl-X accepts the typed query as a new name even when
+/// it fuzzy-matches an existing one, Ctrl-O opens storage-wide actions, Esc locks
+/// the storage and asks for the master password again.
 pub fn pick_or_new(
     candidates: &[String],
     prompt: Option<&str>,
@@ -96,7 +99,7 @@ pub fn pick_or_new(
         candidates,
         true,
         prompt,
-        Some("ctrl-x,ctrl-o"),
+        Some("esc,ctrl-x,ctrl-o"),
         Some(&header),
         true,
     )?;
@@ -109,6 +112,7 @@ fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
     let key = lines.next().unwrap_or("").trim();
     let selected = lines.next().unwrap_or("").trim();
     match key {
+        "esc" => return Pick::Lock,
         "ctrl-x" => {
             return if query.is_empty() {
                 Pick::Cancelled
@@ -203,6 +207,11 @@ mod tests {
         assert!(hint.contains("ctrl-x"));
         assert!(hint.contains("ctrl-o"));
         assert!(HINT_PICK.contains("Esc"));
+    }
+
+    #[test]
+    fn parse_pick_esc_locks() {
+        assert_eq!(parse_pick("query\nesc\nselected\n", Some(0)), Pick::Lock);
     }
 
     #[test]

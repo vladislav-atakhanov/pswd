@@ -375,26 +375,38 @@ const BANNER: &str = r#"                              '||
 const STORAGE_COMPACT: &str = "Compact storage";
 const STORAGE_CHANGE_MASTER: &str = "Change master password";
 const STORAGE_RECOVER: &str = "Recover previous snapshot";
+const STORAGE_LOCK: &str = "Lock storage";
 
-fn storage_actions(path: &StoragePath, master: &Password) -> Result<()> {
+/// Returns true when the in-memory master password is stale and the caller must
+/// ask for it again before the next action.
+fn storage_actions(path: &StoragePath, master: &Password) -> Result<bool> {
     let actions = [
         STORAGE_COMPACT,
         STORAGE_CHANGE_MASTER,
         STORAGE_RECOVER,
+        STORAGE_LOCK,
         ACTION_CANCEL,
     ]
     .map(str::to_owned);
     let Some(choice) = fzf::pick(&actions, Some("Storage: "))? else {
-        return Ok(());
+        return Ok(false);
     };
     match choice.as_str() {
         STORAGE_COMPACT => {
             let _lock = lock_storage(path)?;
-            compact::compact_with(path, master)
+            compact::compact_with(path, master)?;
+            Ok(false)
         }
-        STORAGE_CHANGE_MASTER => init::init(path),
-        STORAGE_RECOVER => compact::recover(path),
-        _ => Ok(()),
+        STORAGE_CHANGE_MASTER => {
+            init::init(path)?;
+            Ok(true)
+        }
+        STORAGE_RECOVER => {
+            compact::recover(path)?;
+            Ok(true)
+        }
+        STORAGE_LOCK => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -431,94 +443,117 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
 }
 
 fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Result<()> {
-    let entries = list_entries(path, &master)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
-    let candidates = entry_candidates(&entries, now);
-    let (garbage, file_size) = storage_usage(path, &master)?;
-    let picked = match fzf::pick_or_new(&candidates, Some("Entry: "), percent(garbage, file_size))?
-    {
-        fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
-        fzf::Pick::StorageActions => return storage_actions(path, &master),
-        fzf::Pick::Cancelled => return Ok(()),
-    };
-    let name = storage_name(strip_age(&picked));
-    let exists = {
-        let _lock = lock_storage_shared(path)?;
-        let mut storage = open(path, &master)?;
-        storage.exists(&name)?
-    };
-    let Some(choice) = fzf::pick(
-        &actions_for(exists),
-        Some(&format!("{}: ", display_name(&name))),
-    )?
-    else {
-        return Ok(());
-    };
-    match choice.as_str() {
-        ACTION_COPY => show_entry(
-            path,
-            &master,
-            timeout,
-            &name,
-            Some(NonZeroUsize::new(1).unwrap()),
-            false,
-        ),
-        ACTION_SHOW => show_entry(path, &master, timeout, &name, None, true),
-        ACTION_EDIT | ACTION_CREATE => {
-            let _lock = lock_storage(path)?;
-            let mut storage = open_write(path, &master)?;
-            edit_entry(&mut storage, &name)
+    let mut master = Some(master);
+    loop {
+        if master.is_none() {
+            master = Some(storage_password(path)?);
         }
-        ACTION_GENERATE_COPY => generate_entry(
-            path,
-            &master,
-            timeout,
-            &name,
-            NonZeroUsize::new(24).unwrap(),
-            false,
-            true,
-            true,
-            true,
-        ),
-        ACTION_GENERATE => {
-            if exists && !confirm(&format!("Replace password for {}", display_name(&name)))? {
-                return Ok(());
+        let entries = list_entries(path, master.as_ref().unwrap())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(Error::other)?;
+        let candidates = entry_candidates(&entries, now);
+        let (garbage, file_size) = storage_usage(path, master.as_ref().unwrap())?;
+        let picked =
+            match fzf::pick_or_new(&candidates, Some("Entry: "), percent(garbage, file_size))? {
+                fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
+                fzf::Pick::StorageActions => {
+                    if storage_actions(path, master.as_ref().unwrap())? {
+                        master = None;
+                    }
+                    continue;
+                }
+                fzf::Pick::Lock => {
+                    master = None;
+                    continue;
+                }
+                fzf::Pick::Cancelled => return Ok(()),
+            };
+        let name = storage_name(strip_age(&picked));
+        let exists = {
+            let _lock = lock_storage_shared(path)?;
+            let mut storage = open(path, master.as_ref().unwrap())?;
+            storage.exists(&name)?
+        };
+        let Some(choice) = fzf::pick(
+            &actions_for(exists),
+            Some(&format!("{}: ", display_name(&name))),
+        )?
+        else {
+            continue;
+        };
+        // Keeping the action in a closure means a single failure is reported
+        // without ending the session.
+        let result = (|| -> Result<()> {
+            let master = master.as_ref().unwrap();
+            match choice.as_str() {
+                ACTION_COPY => show_entry(
+                    path,
+                    master,
+                    timeout,
+                    &name,
+                    Some(NonZeroUsize::new(1).unwrap()),
+                    false,
+                ),
+                ACTION_SHOW => show_entry(path, master, timeout, &name, None, true),
+                ACTION_EDIT | ACTION_CREATE => {
+                    let _lock = lock_storage(path)?;
+                    let mut storage = open_write(path, master)?;
+                    edit_entry(&mut storage, &name)
+                }
+                ACTION_GENERATE_COPY => generate_entry(
+                    path,
+                    master,
+                    timeout,
+                    &name,
+                    NonZeroUsize::new(24).unwrap(),
+                    false,
+                    true,
+                    true,
+                    true,
+                ),
+                ACTION_GENERATE => {
+                    if exists && !confirm(&format!("Replace password for {}", display_name(&name)))?
+                    {
+                        return Ok(());
+                    }
+                    // force+yes: overwrite already confirmed (or new entry); copy to clipboard
+                    generate_entry(
+                        path,
+                        master,
+                        timeout,
+                        &name,
+                        NonZeroUsize::new(24).unwrap(),
+                        false,
+                        true,
+                        true,
+                        true,
+                    )
+                }
+                ACTION_INSERT => insert_entry(path, master, &name, false, true),
+                ACTION_RENAME => {
+                    eprint!("New name for {}: ", display_name(&name));
+                    io::stderr().flush()?;
+                    let mut new_name = String::new();
+                    io::stdin().read_line(&mut new_name)?;
+                    let new_name = new_name.trim();
+                    if new_name.is_empty() {
+                        return Ok(());
+                    }
+                    rename_entry(path, master, &name, &storage_name(new_name), false)
+                }
+                ACTION_REMOVE => {
+                    if !confirm(&format!("Remove {}", display_name(&name)))? {
+                        return Ok(());
+                    }
+                    remove_entry(path, master, &name, false)
+                }
+                _ => Ok(()),
             }
-            // force+yes: overwrite already confirmed (or new entry); copy to clipboard
-            generate_entry(
-                path,
-                &master,
-                timeout,
-                &name,
-                NonZeroUsize::new(24).unwrap(),
-                false,
-                true,
-                true,
-                true,
-            )
+        })();
+        if let Err(e) = result {
+            eprintln!("Error: {e}");
         }
-        ACTION_INSERT => insert_entry(path, &master, &name, false, true),
-        ACTION_RENAME => {
-            eprint!("New name for {}: ", display_name(&name));
-            io::stderr().flush()?;
-            let mut new_name = String::new();
-            io::stdin().read_line(&mut new_name)?;
-            let new_name = new_name.trim();
-            if new_name.is_empty() {
-                return Ok(());
-            }
-            rename_entry(path, &master, &name, &storage_name(new_name), false)
-        }
-        ACTION_REMOVE => {
-            if !confirm(&format!("Remove {}", display_name(&name)))? {
-                return Ok(());
-            }
-            remove_entry(path, &master, &name, false)
-        }
-        ACTION_CANCEL => Ok(()),
-        _ => Ok(()),
     }
 }
 
