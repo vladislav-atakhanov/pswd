@@ -21,7 +21,7 @@ use clap::Parser;
 use pswd_core::{PassName, Password, Storage};
 use utils::{
     StoragePath, create_private_new, display_name, is_storage_name, lock_storage,
-    lock_storage_shared, open, open_write, storage_name, storage_password,
+    lock_storage_shared, open, open_write, require_storage, storage_name, storage_password,
 };
 
 fn main() {
@@ -41,6 +41,14 @@ fn run() -> Result<()> {
     let Some(command) = args.command else {
         return interactive(&args.path, args.timeout);
     };
+    // `init` may create the storage and `clear-clipboard` only touches the clipboard.
+    if !matches!(&command, Init { .. } | ClearClipboard { .. }) {
+        let path = match &command {
+            Compact { storage } | Recover { storage } => storage.as_ref().unwrap_or(&args.path),
+            _ => &args.path,
+        };
+        require_storage(path)?;
+    }
     match command {
         Init { storage } => init::init(&storage.unwrap_or(args.path)),
         Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),

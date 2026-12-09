@@ -46,6 +46,17 @@ pub fn lock_storage_shared(path: &StoragePath) -> io::Result<File> {
     lock_storage_with(path, true)
 }
 
+pub fn require_storage(path: &StoragePath) -> io::Result<()> {
+    if std::fs::exists(path.as_ref())? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Storage {} not found", colors::path(path)),
+        ))
+    }
+}
+
 const ENTRY_SUFFIX: &str = ".txt";
 
 fn without_entry_suffix(name: &str) -> &str {
@@ -234,6 +245,25 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         sync_parent_directory(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn require_storage_rejects_missing_path() {
+        let path: StoragePath = std::env::temp_dir()
+            .join(format!("pswd-missing-storage-{}", std::process::id()))
+            .to_string_lossy()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(path.as_ref());
+
+        assert_eq!(
+            require_storage(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        std::fs::write(path.as_ref(), b"x").unwrap();
+        require_storage(&path).unwrap();
+        std::fs::remove_file(path.as_ref()).unwrap();
     }
 
     #[test]
