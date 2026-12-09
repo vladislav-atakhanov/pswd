@@ -117,21 +117,25 @@ fn run() -> Result<()> {
         }
         Info => {
             let master = storage_password(&args.path)?;
-            let _lock = lock_storage_shared(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
-            let file_size = std::fs::metadata(args.path.as_ref())?.len();
-            let live = storage.live_bytes()?;
-            let garbage = file_size.saturating_sub(live);
-            let percent = if file_size == 0 {
-                0
-            } else {
-                (garbage as u128 * 100 / file_size as u128) as u64
-            };
-            println!("Garbage: {garbage} / {file_size} ({percent}%)");
-            Ok(())
+            storage_info(&args.path, &master)
         }
         ClearClipboard { time } => clipboard::clear(time),
     }
+}
+
+fn storage_info(path: &StoragePath, master: &Password) -> Result<()> {
+    let _lock = lock_storage_shared(path)?;
+    let mut storage = open(path, master)?;
+    let file_size = std::fs::metadata(path.as_ref())?.len();
+    let live = storage.live_bytes()?;
+    let garbage = file_size.saturating_sub(live);
+    let percent = if file_size == 0 {
+        0
+    } else {
+        (garbage as u128 * 100 / file_size as u128) as u64
+    };
+    println!("Garbage: {garbage} / {file_size} ({percent}%)");
+    Ok(())
 }
 
 fn list_entry_names(path: &StoragePath, master: &Password) -> Result<Vec<String>> {
@@ -304,6 +308,35 @@ const BANNER: &str = r#"                              '||
  ||
 ''''"#;
 
+const STORAGE_COMPACT: &str = "Compact storage";
+const STORAGE_CHANGE_MASTER: &str = "Change master password";
+const STORAGE_INFO: &str = "Storage info";
+const STORAGE_RECOVER: &str = "Recover previous snapshot";
+
+fn storage_actions(path: &StoragePath, master: &Password) -> Result<()> {
+    let actions = [
+        STORAGE_COMPACT,
+        STORAGE_CHANGE_MASTER,
+        STORAGE_INFO,
+        STORAGE_RECOVER,
+        ACTION_CANCEL,
+    ]
+    .map(str::to_owned);
+    let Some(choice) = fzf::pick(&actions, Some("Storage: "))? else {
+        return Ok(());
+    };
+    match choice.as_str() {
+        STORAGE_COMPACT => {
+            let _lock = lock_storage(path)?;
+            compact::compact_with(path, master)
+        }
+        STORAGE_CHANGE_MASTER => init::init(path),
+        STORAGE_INFO => storage_info(path, master),
+        STORAGE_RECOVER => compact::recover(path),
+        _ => Ok(()),
+    }
+}
+
 fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     if !io::stdin().is_terminal() {
         return Err(Error::other(
@@ -318,6 +351,7 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     let names = list_entry_names(path, &master)?;
     let picked = match fzf::pick_or_new(&names, Some("Entry: "))? {
         fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
+        fzf::Pick::StorageActions => return storage_actions(path, &master),
         fzf::Pick::Cancelled => return Ok(()),
     };
     let name = storage_name(&picked);

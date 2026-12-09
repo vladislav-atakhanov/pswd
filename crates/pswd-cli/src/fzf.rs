@@ -5,7 +5,7 @@ use std::{
 
 const HINT_PICK: &str = "Enter select · Esc cancel · type to filter";
 
-const HINT_PICK_OR_NEW: &str = "Enter open · Ctrl-X new · Esc cancel · type to filter";
+const HINT_PICK_OR_NEW: &str = "Enter open · Ctrl-X new · Ctrl-O storage actions · Esc cancel";
 
 fn run_fzf(
     candidates: &[String],
@@ -74,18 +74,19 @@ pub fn pick(candidates: &[String], prompt: Option<&str>) -> io::Result<Option<St
 pub enum Pick {
     Selected(String),
     New(String),
+    StorageActions,
     Cancelled,
 }
 
-/// Runs fzf with `--print-query` and `--expect=ctrl-x`: Enter selects the
+/// Runs fzf with `--print-query` and `--expect=ctrl-x,ctrl-o`: Enter selects the
 /// highlighted entry, Ctrl-X accepts the typed query as a new name even when
-/// it fuzzy-matches an existing one.
+/// it fuzzy-matches an existing one, Ctrl-O opens storage-wide actions.
 pub fn pick_or_new(candidates: &[String], prompt: Option<&str>) -> io::Result<Pick> {
     let (code, stdout) = run_fzf(
         candidates,
         true,
         prompt,
-        Some("ctrl-x"),
+        Some("ctrl-x,ctrl-o"),
         Some(HINT_PICK_OR_NEW),
     )?;
     Ok(parse_pick(&stdout, code))
@@ -96,12 +97,16 @@ fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
     let query = lines.next().unwrap_or("").trim();
     let key = lines.next().unwrap_or("").trim();
     let selected = lines.next().unwrap_or("").trim();
-    if key == "ctrl-x" {
-        return if query.is_empty() {
-            Pick::Cancelled
-        } else {
-            Pick::New(query.to_owned())
-        };
+    match key {
+        "ctrl-x" => {
+            return if query.is_empty() {
+                Pick::Cancelled
+            } else {
+                Pick::New(query.to_owned())
+            };
+        }
+        "ctrl-o" => return Pick::StorageActions,
+        _ => {}
     }
     match code {
         Some(0) => {
@@ -183,7 +188,17 @@ mod tests {
 
     #[test]
     fn hints_mention_their_keys() {
-        assert!(HINT_PICK_OR_NEW.to_ascii_lowercase().contains("ctrl-x"));
+        let hint = HINT_PICK_OR_NEW.to_ascii_lowercase();
+        assert!(hint.contains("ctrl-x"));
+        assert!(hint.contains("ctrl-o"));
         assert!(HINT_PICK.contains("Esc"));
+    }
+
+    #[test]
+    fn parse_pick_ctrl_o_opens_storage_actions() {
+        assert_eq!(
+            parse_pick("\nctrl-o\nmail\n", Some(0)),
+            Pick::StorageActions
+        );
     }
 }
