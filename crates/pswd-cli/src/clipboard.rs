@@ -36,7 +36,7 @@ pub fn clear(duration: NonZeroU64) -> Result<()> {
     Ok(())
 }
 
-pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<()> {
+pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<String> {
     if delay_secs > 0 {
         let exe = std::env::current_exe()?;
         let hash = sha256(text);
@@ -65,13 +65,12 @@ pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<()> {
     let mut clipboard = Clipboard::new().map_err(Error::other)?;
     clipboard.set_text(text).map_err(Error::other)?;
     if delay_secs > 0 {
-        println!(
+        Ok(format!(
             "Copied {} to clipboard. Will clear in {} seconds.",
             colors::password(name),
             delay_secs
-        );
+        ))
     } else {
-        println!("Copied {} to clipboard.", colors::password(name));
+        Ok(format!("Copied {} to clipboard.", colors::password(name)))
     }
-    Ok(())
 }

@@ -86,7 +86,11 @@ fn run() -> Result<()> {
         Show { name, clip, yes } => {
             let master = storage_password(&args.path)?;
             let name = storage_name(&name);
-            show_entry(&args.path, &master, args.timeout, &name, clip, yes)
+            if let Some(message) = show_entry(&args.path, &master, args.timeout, &name, clip, yes)?
+            {
+                println!("{message}");
+            }
+            Ok(())
         }
         Generate {
             name,
@@ -98,7 +102,7 @@ fn run() -> Result<()> {
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            generate_entry(
+            if let Some(message) = generate_entry(
                 &args.path,
                 &master,
                 args.timeout,
@@ -108,7 +112,10 @@ fn run() -> Result<()> {
                 clip,
                 force,
                 yes,
-            )
+            )? {
+                println!("{message}");
+            }
+            Ok(())
         }
         Insert {
             name,
@@ -125,7 +132,10 @@ fn run() -> Result<()> {
             let name = storage_name(&name);
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
-            edit_entry(&mut storage, &name)
+            if let Some(message) = edit_entry(&mut storage, &name)? {
+                eprintln!("{message}");
+            }
+            Ok(())
         }
         Info => {
             let master = storage_password(&args.path)?;
@@ -220,9 +230,9 @@ fn show_entry(
     name: &str,
     clip: Option<NonZeroUsize>,
     yes: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if clip.is_none() && !yes && !confirm_display(display_name(name))? {
-        return Ok(());
+        return Ok(None);
     }
 
     let _lock = lock_storage_shared(path)?;
@@ -241,7 +251,7 @@ fn generate_entry(
     clip: bool,
     force: bool,
     yes: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // Declining only suppresses printing; the password is still generated and stored.
     let show = clip || yes || confirm_display(display_name(name))?;
     let _lock = lock_storage(path)?;
@@ -262,21 +272,24 @@ fn generate_entry(
         storage.insert(name, &mut content.as_bytes(), now)?;
     }
     if clip {
-        clipboard::copy(display_name(name), &password, timeout)
+        Ok(Some(clipboard::copy(
+            display_name(name),
+            &password,
+            timeout,
+        )?))
     } else {
         if show {
-            println!(
+            Ok(Some(format!(
                 "The generated password for {} is: {}",
                 colors::password(display_name(name)),
                 colors::data(&password)
-            );
+            )))
         } else {
-            println!(
+            Ok(Some(format!(
                 "The generated password for {} was saved.",
                 colors::password(display_name(name))
-            );
+            )))
         }
-        Ok(())
     }
 }
 
@@ -444,6 +457,7 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
 
 fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Result<()> {
     let mut master = Some(master);
+    let mut footer: Option<String> = None;
     loop {
         if master.is_none() {
             master = Some(storage_password(path)?);
@@ -454,21 +468,30 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
             .map_err(Error::other)?;
         let candidates = entry_candidates(&entries, now);
         let (garbage, file_size) = storage_usage(path, master.as_ref().unwrap())?;
-        let picked =
-            match fzf::pick_or_new(&candidates, Some("Entry: "), percent(garbage, file_size))? {
-                fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
-                fzf::Pick::StorageActions => {
-                    if storage_actions(path, master.as_ref().unwrap())? {
-                        master = None;
-                    }
-                    continue;
-                }
-                fzf::Pick::Lock => {
+        let picked = match fzf::pick_or_new(
+            &candidates,
+            Some("Entry: "),
+            percent(garbage, file_size),
+            footer.as_deref(),
+        )? {
+            fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
+            fzf::Pick::StorageActions => {
+                if storage_actions(path, master.as_ref().unwrap())? {
                     master = None;
-                    continue;
                 }
-                fzf::Pick::Cancelled => return Ok(()),
-            };
+                continue;
+            }
+            fzf::Pick::Lock => {
+                master = None;
+                continue;
+            }
+            fzf::Pick::Cancelled => {
+                if let Some(footer) = &footer {
+                    eprintln!("{footer}");
+                }
+                return Ok(());
+            }
+        };
         let name = storage_name(strip_age(&picked));
         let exists = {
             let _lock = lock_storage_shared(path)?;
@@ -484,7 +507,7 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
         };
         // Keeping the action in a closure means a single failure is reported
         // without ending the session.
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<String>> {
             let master = master.as_ref().unwrap();
             match choice.as_str() {
                 ACTION_COPY => show_entry(
@@ -515,7 +538,7 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
                 ACTION_GENERATE => {
                     if exists && !confirm(&format!("Replace password for {}", display_name(&name)))?
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     // force+yes: overwrite already confirmed (or new entry); copy to clipboard
                     generate_entry(
@@ -530,7 +553,7 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
                         true,
                     )
                 }
-                ACTION_INSERT => insert_entry(path, master, &name, false, true),
+                ACTION_INSERT => insert_entry(path, master, &name, false, true).map(|()| None),
                 ACTION_RENAME => {
                     eprint!("New name for {}: ", display_name(&name));
                     io::stderr().flush()?;
@@ -538,21 +561,22 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
                     io::stdin().read_line(&mut new_name)?;
                     let new_name = new_name.trim();
                     if new_name.is_empty() {
-                        return Ok(());
+                        return Ok(None);
                     }
-                    rename_entry(path, master, &name, &storage_name(new_name), false)
+                    rename_entry(path, master, &name, &storage_name(new_name), false).map(|()| None)
                 }
                 ACTION_REMOVE => {
                     if !confirm(&format!("Remove {}", display_name(&name)))? {
-                        return Ok(());
+                        return Ok(None);
                     }
-                    remove_entry(path, master, &name, false)
+                    remove_entry(path, master, &name, false).map(|()| None)
                 }
-                _ => Ok(()),
+                _ => Ok(None),
             }
         })();
-        if let Err(e) = result {
-            eprintln!("Error: {e}");
+        match result {
+            Ok(message) => footer = message,
+            Err(e) => footer = Some(format!("Error: {e}")),
         }
     }
 }
@@ -562,7 +586,7 @@ fn display_entry(
     name: &str,
     clip: Option<NonZeroUsize>,
     timeout: u64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let mut reader = storage.read(name)?;
     if let Some(line) = clip {
         let mut content = Password::default();
@@ -573,12 +597,16 @@ fn display_entry(
             }
         }
         trim_line_ending(&mut content);
-        clipboard::copy(display_name(name), &content, timeout)
+        Ok(Some(clipboard::copy(
+            display_name(name),
+            &content,
+            timeout,
+        )?))
     } else {
         let mut stdout = io::stdout().lock();
         let mut reader = colors::data_from(reader);
         io::copy(&mut reader, &mut stdout)?;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -647,7 +675,7 @@ fn resolve_editor(
 /// Opens an entry in `$EDITOR` and replaces its contents with the result,
 /// creating the entry if it does not exist yet. Exits without changes if the
 /// editor aborts or writes nothing new.
-fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
+fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<Option<String>> {
     let (content, existed) = match storage.read(name) {
         Ok(mut current) => {
             let mut content = Vec::new();
@@ -707,8 +735,7 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
     File::open(&temp_path)?.read_to_end(&mut new_content)?;
 
     if new_content == content {
-        eprintln!("{} unchanged", display_name(name));
-        return Ok(()); // no changes: keep storage untouched
+        return Ok(Some(format!("{} unchanged", display_name(name)))); // no changes: keep storage untouched
     }
 
     let now = SystemTime::now()
@@ -716,11 +743,10 @@ fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<()> {
         .map_err(Error::other)?;
     storage.insert(name, &mut new_content.as_slice(), now)?;
     if existed {
-        eprintln!("{} updated", display_name(name));
+        Ok(Some(format!("{} updated", display_name(name))))
     } else {
-        eprintln!("{} created", display_name(name));
+        Ok(Some(format!("{} created", display_name(name))))
     }
-    Ok(())
 }
 
 fn trim_line_ending(line: &mut Password) {
@@ -928,12 +954,14 @@ mod tests {
 
         // Editor rewrites the file: changes are saved.
         unsafe { std::env::set_var("EDITOR", &editor_ok) };
-        edit_entry(&mut storage, "test.txt").unwrap();
+        let message = edit_entry(&mut storage, "test.txt").unwrap();
+        assert_eq!(message, Some("test updated".to_owned()));
         assert_eq!(read_entry(&mut storage, "test.txt"), b"changed\n");
 
         // Editor leaves the file alone: no-op, entry still valid.
         unsafe { std::env::set_var("EDITOR", &editor_noop) };
-        edit_entry(&mut storage, "test.txt").unwrap();
+        let message = edit_entry(&mut storage, "test.txt").unwrap();
+        assert_eq!(message, Some("test unchanged".to_owned()));
         assert_eq!(read_entry(&mut storage, "test.txt"), b"changed\n");
 
         // Editor aborts: error, and the entry is untouched.
@@ -943,13 +971,15 @@ mod tests {
 
         // Missing entry with content written by the editor: created.
         unsafe { std::env::set_var("EDITOR", &editor_ok) };
-        edit_entry(&mut storage, "brand-new.txt").unwrap();
+        let message = edit_entry(&mut storage, "brand-new.txt").unwrap();
+        assert_eq!(message, Some("brand-new created".to_owned()));
         assert!(storage.exists("brand-new.txt").unwrap());
         assert_eq!(read_entry(&mut storage, "brand-new.txt"), b"changed\n");
 
         // Missing entry left empty by the editor: nothing created.
         unsafe { std::env::set_var("EDITOR", &editor_noop) };
-        edit_entry(&mut storage, "never-created.txt").unwrap();
+        let message = edit_entry(&mut storage, "never-created.txt").unwrap();
+        assert_eq!(message, Some("never-created unchanged".to_owned()));
         assert!(!storage.exists("never-created.txt").unwrap());
 
         let _ = fs::remove_file(&vault);

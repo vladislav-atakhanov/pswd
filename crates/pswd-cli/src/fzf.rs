@@ -14,6 +14,7 @@ fn run_fzf(
     prompt: Option<&str>,
     expect: Option<&str>,
     header: Option<&str>,
+    footer: Option<&str>,
     name_field: bool,
 ) -> io::Result<(Option<i32>, String)> {
     let mut command = Command::new("fzf");
@@ -32,6 +33,9 @@ fn run_fzf(
     }
     if let Some(header) = header {
         command.arg(format!("--header={header}"));
+    }
+    if let Some(footer) = footer {
+        command.arg(format!("--footer={footer}"));
     }
     let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
@@ -69,7 +73,15 @@ fn run_fzf(
 /// Runs fzf over the candidates and returns the chosen one.
 /// `None` means cancelled (Esc/Ctrl-C) or nothing matched.
 pub fn pick(candidates: &[String], prompt: Option<&str>) -> io::Result<Option<String>> {
-    let (code, stdout) = run_fzf(candidates, false, prompt, None, Some(HINT_PICK), false)?;
+    let (code, stdout) = run_fzf(
+        candidates,
+        false,
+        prompt,
+        None,
+        Some(HINT_PICK),
+        None,
+        false,
+    )?;
     match code {
         Some(0) => Ok(Some(stdout.trim_end_matches(['\n', '\r']).to_owned())),
         _ => Ok(None),
@@ -93,6 +105,7 @@ pub fn pick_or_new(
     candidates: &[String],
     prompt: Option<&str>,
     garbage_percent: u64,
+    footer: Option<&str>,
 ) -> io::Result<Pick> {
     let header = format!("{HINT_PICK_OR_NEW} · Garbage: {garbage_percent}%");
     let (code, stdout) = run_fzf(
@@ -101,6 +114,7 @@ pub fn pick_or_new(
         prompt,
         Some("esc,ctrl-x,ctrl-o"),
         Some(&header),
+        footer,
         true,
     )?;
     Ok(parse_pick(&stdout, code))
