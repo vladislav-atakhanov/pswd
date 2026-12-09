@@ -29,7 +29,7 @@ fn get_master_password(r: &str, p: &str) -> Result<Password> {
     Ok(password)
 }
 
-pub fn init(storage_path: &StoragePath) -> Result<()> {
+pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;
@@ -58,15 +58,19 @@ pub fn init(storage_path: &StoragePath) -> Result<()> {
             return Err(e);
         }
         sync_parent_directory(storage_path.as_ref())?;
+        Ok(Some(format!(
+            "Master password changed for {}",
+            colors::path(storage_path)
+        )))
     } else {
-        create_new(storage_path)?;
-    };
-    Ok(())
+        let (_, message) = create_new(storage_path)?;
+        Ok(message)
+    }
 }
 
 /// Prompts for a master password and creates a new storage, returning the
 /// password so an interactive session can continue without asking again.
-pub fn create_new(storage_path: &StoragePath) -> Result<Password> {
+pub fn create_new(storage_path: &StoragePath) -> Result<(Password, Option<String>)> {
     let msg = format!(
         "Password for new storage at {}: ",
         colors::path(storage_path)
@@ -88,6 +92,11 @@ pub fn create_new(storage_path: &StoragePath) -> Result<Password> {
     }
     let _storage = storage?;
     sync_parent_directory(storage_path.as_ref())?;
-    println!("New storage initialized at {}", colors::path(storage_path));
-    Ok(master)
+    Ok((
+        master,
+        Some(format!(
+            "New storage initialized at {}",
+            colors::path(storage_path)
+        )),
+    ))
 }

@@ -50,9 +50,19 @@ fn run() -> Result<()> {
         require_storage(path)?;
     }
     match command {
-        Init { storage } => init::init(&storage.unwrap_or(args.path)),
+        Init { storage } => {
+            if let Some(message) = init::init(&storage.unwrap_or(args.path))? {
+                println!("{message}");
+            }
+            Ok(())
+        }
         Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
-        Recover { storage } => compact::recover(&storage.unwrap_or(args.path)),
+        Recover { storage } => {
+            if let Some(message) = compact::recover(&storage.unwrap_or(args.path))? {
+                println!("{message}");
+            }
+            Ok(())
+        }
         List { target } => {
             let master = storage_password(&args.path)?;
             let _lock = lock_storage_shared(&args.path)?;
@@ -390,9 +400,9 @@ const STORAGE_CHANGE_MASTER: &str = "Change master password";
 const STORAGE_RECOVER: &str = "Recover previous snapshot";
 const STORAGE_LOCK: &str = "Lock storage";
 
-/// Returns true when the in-memory master password is stale and the caller must
-/// ask for it again before the next action.
-fn storage_actions(path: &StoragePath, master: &Password) -> Result<bool> {
+/// Returns whether the in-memory master password is stale (so the caller must
+/// ask for it again before the next action) and an optional footer message.
+fn storage_actions(path: &StoragePath, master: &Password) -> Result<(bool, Option<String>)> {
     let actions = [
         STORAGE_COMPACT,
         STORAGE_CHANGE_MASTER,
@@ -402,24 +412,25 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<bool> {
     ]
     .map(str::to_owned);
     let Some(choice) = fzf::pick(&actions, Some("Storage: "))? else {
-        return Ok(false);
+        return Ok((false, None));
     };
     match choice.as_str() {
         STORAGE_COMPACT => {
             let _lock = lock_storage(path)?;
-            compact::compact_with(path, master)?;
-            Ok(false)
+            let message = compact::compact_with(path, master)?;
+            Ok((false, message))
         }
         STORAGE_CHANGE_MASTER => {
-            init::init(path)?;
-            Ok(true)
+            let message = init::init(path)?;
+            Ok((true, message))
         }
         STORAGE_RECOVER => {
-            compact::recover(path)?;
-            Ok(true)
+            let _lock = lock_storage(path)?;
+            let message = compact::recover_with(path, master)?;
+            Ok((true, message))
         }
-        STORAGE_LOCK => Ok(true),
-        _ => Ok(false),
+        STORAGE_LOCK => Ok((true, Some("Storage locked".to_owned()))),
+        _ => Ok((false, None)),
     }
 }
 
@@ -447,17 +458,23 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         }
         target
     };
-    let master = if fs::exists(path.as_ref())? {
-        storage_password(&path)?
+    let (master, footer) = if fs::exists(path.as_ref())? {
+        (storage_password(&path)?, None)
     } else {
-        init::create_new(&path)?
+        let (master, message) = init::create_new(&path)?;
+        (master, message)
     };
-    interactive_session(&path, timeout, master)
+    interactive_session(&path, timeout, master, footer)
 }
 
-fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Result<()> {
+fn interactive_session(
+    path: &StoragePath,
+    timeout: u64,
+    master: Password,
+    footer: Option<String>,
+) -> Result<()> {
     let mut master = Some(master);
-    let mut footer: Option<String> = None;
+    let mut footer = footer;
     loop {
         if master.is_none() {
             master = Some(storage_password(path)?);
@@ -476,12 +493,15 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
         )? {
             fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
             fzf::Pick::StorageActions => {
-                if storage_actions(path, master.as_ref().unwrap())? {
+                let (lock, message) = storage_actions(path, master.as_ref().unwrap())?;
+                footer = message;
+                if lock {
                     master = None;
                 }
                 continue;
             }
             fzf::Pick::Lock => {
+                footer = Some("Storage locked".to_owned());
                 master = None;
                 continue;
             }
@@ -553,7 +573,8 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
                         true,
                     )
                 }
-                ACTION_INSERT => insert_entry(path, master, &name, false, true).map(|()| None),
+                ACTION_INSERT => insert_entry(path, master, &name, false, true)
+                    .map(|()| Some(format!("{} inserted", display_name(&name)))),
                 ACTION_RENAME => {
                     eprint!("New name for {}: ", display_name(&name));
                     io::stderr().flush()?;
@@ -563,13 +584,21 @@ fn interactive_session(path: &StoragePath, timeout: u64, master: Password) -> Re
                     if new_name.is_empty() {
                         return Ok(None);
                     }
-                    rename_entry(path, master, &name, &storage_name(new_name), false).map(|()| None)
+                    let new_name = storage_name(new_name);
+                    rename_entry(path, master, &name, &new_name, false).map(|()| {
+                        Some(format!(
+                            "{} renamed to {}",
+                            display_name(&name),
+                            display_name(&new_name)
+                        ))
+                    })
                 }
                 ACTION_REMOVE => {
                     if !confirm(&format!("Remove {}", display_name(&name)))? {
                         return Ok(None);
                     }
-                    remove_entry(path, master, &name, false).map(|()| None)
+                    remove_entry(path, master, &name, false)
+                        .map(|()| Some(format!("{} removed", display_name(&name))))
                 }
                 _ => Ok(None),
             }
@@ -603,10 +632,9 @@ fn display_entry(
             timeout,
         )?))
     } else {
-        let mut stdout = io::stdout().lock();
-        let mut reader = colors::data_from(reader);
-        io::copy(&mut reader, &mut stdout)?;
-        Ok(None)
+        let mut content = Password::default();
+        reader.read_to_string(&mut content)?;
+        Ok(Some(colors::data(&content).to_string()))
     }
 }
 
@@ -937,6 +965,15 @@ mod tests {
                 "unexpected {unexpected}"
             );
         }
+    }
+
+    #[test]
+    fn display_entry_returns_content_for_non_clip_show() {
+        let vault = temp_path("display.pswd");
+        let mut storage = make_storage(&vault, b"original\n");
+        let message = display_entry(&mut storage, "test.txt", None, 0).unwrap();
+        assert_eq!(message, Some("original\n".to_owned()));
+        let _ = fs::remove_file(&vault);
     }
 
     #[test]
