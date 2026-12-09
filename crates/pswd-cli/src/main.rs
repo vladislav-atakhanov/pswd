@@ -166,7 +166,29 @@ fn format_age(age: Duration) -> String {
 }
 
 fn strip_age(value: &str) -> &str {
-    value.rsplit_once('\t').map_or(value, |(name, _)| name)
+    value
+        .rsplit_once('\t')
+        .map_or(value, |(name, _)| name.trim_end())
+}
+
+/// Formats entries as aligned fzf rows: the name column is padded to the
+/// longest name and the age column is right-aligned, so ages line up.
+fn entry_candidates(entries: &[(String, Duration)], now: Duration) -> Vec<String> {
+    let name_width = entries
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let ages: Vec<_> = entries
+        .iter()
+        .map(|(_, modified)| format_age(now.saturating_sub(*modified)))
+        .collect();
+    let age_width = ages.iter().map(String::len).max().unwrap_or(0);
+    entries
+        .iter()
+        .zip(ages)
+        .map(|((name, _), age)| format!("{name:<name_width$}\t{age:>age_width$}"))
+        .collect()
 }
 
 fn show_entry(
@@ -371,10 +393,7 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(Error::other)?;
-    let candidates: Vec<_> = entries
-        .iter()
-        .map(|(name, modified)| format!("{name}\t{}", format_age(now.saturating_sub(*modified))))
-        .collect();
+    let candidates = entry_candidates(&entries, now);
     let picked = match fzf::pick_or_new(&candidates, Some("Entry: "))? {
         fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
         fzf::Pick::StorageActions => return storage_actions(path, &master),
@@ -726,11 +745,24 @@ mod tests {
     }
 
     #[test]
-    fn strip_age_drops_the_last_tab_field() {
-        assert_eq!(strip_age("mail\t2h"), "mail");
+    fn strip_age_drops_the_last_tab_field_and_name_padding() {
+        assert_eq!(strip_age("mail  \t2h"), "mail");
         assert_eq!(strip_age("newname"), "newname");
         // Names may contain tabs; only the age suffix after the LAST tab is dropped.
         assert_eq!(strip_age("a\tb\t5m"), "a\tb");
+    }
+
+    #[test]
+    fn entry_candidates_align_names_and_ages() {
+        let now = Duration::from_secs(100 * 86_400 + 2 * 3_600);
+        let entries = [
+            ("backup".to_owned(), now - Duration::from_secs(2 * 3_600)),
+            ("mail".to_owned(), now - Duration::from_secs(100 * 86_400)),
+        ];
+        assert_eq!(
+            entry_candidates(&entries, now),
+            ["backup\t  2h", "mail  \t100d"]
+        );
     }
 
     #[test]
