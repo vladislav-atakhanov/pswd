@@ -819,40 +819,65 @@ impl<B: StorageBackend> Iterator for PrefixScan<'_, B> {
     }
 }
 
+/// Deepest tree accepted while reading. The writer keeps the tree balanced with
+/// at least two children per internal node, so even a u64-sized vault cannot
+/// legitimately exceed this.
+const MAX_TREE_DEPTH: usize = 64;
+
 /// Walks leaves in key order through the tree (not the leaf links), validating
-/// that keys are strictly increasing.
+/// that keys are strictly increasing. Returns the summed stored length of the
+/// visited pages.
+///
+/// Deliberately keeps no set of visited offsets: a cycle or a node that repeats
+/// a child exhausts the depth or byte budget and is rejected as corruption.
 fn walk_entries<B: StorageBackend>(
     backend: &mut B,
     page_store: &PageStore,
-    offset: u64,
-    seen: &mut HashSet<u64>,
-    previous: &mut Option<String>,
-    visit: &mut dyn FnMut(&TreeEntry),
-) -> Result<()> {
-    if offset == 0 {
-        return Ok(());
+    root: u64,
+    visit: &mut dyn FnMut(&TreeEntry) -> Result<()>,
+) -> Result<u64> {
+    if root == 0 {
+        return Ok(0);
     }
-    if !seen.insert(offset) {
-        return Err(invalid_node());
-    }
-    match read_node(backend, page_store, offset)? {
-        Node::Leaf(leaf) => {
-            for entry in &leaf.entries {
-                let key = entry.name.normalized();
-                if previous.as_deref().is_some_and(|previous| previous >= key) {
-                    return Err(invalid_node());
+    let file_len = backend.len()?;
+    let mut page_bytes = 0u64;
+    let mut previous: Option<String> = None;
+    let mut stack = vec![(root, 1usize)];
+    while let Some((offset, depth)) = stack.pop() {
+        if offset == 0 {
+            continue;
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(invalid_node());
+        }
+        // Live pages never add up to more bytes than the whole file, so this
+        // bounds the walk without remembering every offset.
+        page_bytes = page_bytes
+            .checked_add(page_store.stored_len(backend, offset)?)
+            .filter(|total| *total <= file_len)
+            .ok_or_else(invalid_node)?;
+        match read_node(backend, page_store, offset)? {
+            Node::Leaf(leaf) => {
+                for entry in &leaf.entries {
+                    let key = entry.name.normalized();
+                    if previous.as_deref().is_some_and(|previous| previous >= key) {
+                        return Err(invalid_node());
+                    }
+                    previous = Some(key.to_owned());
+                    visit(entry)?;
                 }
-                *previous = Some(key.to_owned());
-                visit(entry);
             }
-        }
-        Node::Internal(node) => {
-            for child in node.children {
-                walk_entries(backend, page_store, child, seen, previous, visit)?;
+            Node::Internal(node) => {
+                stack.extend(
+                    node.children
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, depth + 1)),
+                );
             }
         }
     }
-    Ok(())
+    Ok(page_bytes)
 }
 
 /// Counts the bytes reachable from `root`: the header and commit slots, the
@@ -862,28 +887,26 @@ pub(crate) fn live_bytes<B: StorageBackend>(
     page_store: &PageStore,
     root: u64,
 ) -> Result<u64> {
-    let mut seen = HashSet::new();
-    let mut previous = None;
+    let file_len = backend.len()?;
     let mut data_bytes = 0u64;
-    walk_entries(
-        backend,
-        page_store,
-        root,
-        &mut seen,
-        &mut previous,
-        &mut |entry| {
-            if entry.length != 0 {
-                data_bytes = data_bytes.saturating_add(crate::data::stored_len(entry.length));
-            }
-        },
-    )?;
-    let mut pages = 0u64;
-    for offset in &seen {
-        pages = pages.saturating_add(page_store.stored_len(backend, *offset)?);
-    }
-    Ok(crate::DATA_START
-        .saturating_add(data_bytes)
-        .saturating_add(pages))
+    let page_bytes = walk_entries(backend, page_store, root, &mut |entry| {
+        if entry.length == 0 {
+            return Ok(());
+        }
+        let stored = crate::data::stored_len(entry.length);
+        let end = entry.offset.checked_add(stored).ok_or_else(invalid_node)?;
+        if entry.offset < crate::DATA_START || end > file_len {
+            return Err(invalid_node());
+        }
+        data_bytes = data_bytes.checked_add(stored).ok_or_else(invalid_node)?;
+        Ok(())
+    })?;
+    let total = crate::DATA_START
+        .checked_add(page_bytes)
+        .and_then(|total| total.checked_add(data_bytes))
+        .filter(|total| *total <= file_len)
+        .ok_or_else(invalid_node)?;
+    Ok(total)
 }
 
 pub(crate) fn oldest<B: StorageBackend>(
@@ -892,23 +915,15 @@ pub(crate) fn oldest<B: StorageBackend>(
     root: u64,
 ) -> Result<Option<TreeEntry>> {
     let mut best: Option<TreeEntry> = None;
-    let mut seen = HashSet::new();
-    let mut previous = None;
-    walk_entries(
-        backend,
-        page_store,
-        root,
-        &mut seen,
-        &mut previous,
-        &mut |entry| {
-            if best
-                .as_ref()
-                .is_none_or(|current| entry.modified_at < current.modified_at)
-            {
-                best = Some(entry.clone());
-            }
-        },
-    )?;
+    walk_entries(backend, page_store, root, &mut |entry| {
+        if best
+            .as_ref()
+            .is_none_or(|current| entry.modified_at < current.modified_at)
+        {
+            best = Some(entry.clone());
+        }
+        Ok(())
+    })?;
     Ok(best)
 }
 
@@ -1544,6 +1559,89 @@ mod tests {
             scan_prefix(&mut backend, &store, offset, "")
                 .unwrap_err()
                 .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn live_bytes_and_oldest_reject_cyclic_trees() {
+        let (mut backend, mut store) = store();
+        let offset = store.next_offset();
+        let cyclic = InternalNode {
+            separators: vec!["b".into()],
+            children: vec![offset, offset],
+        };
+        store
+            .alloc_write(
+                &mut backend,
+                PageKind::TreeInternal,
+                GENERATION,
+                0,
+                &cyclic.encode().unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            live_bytes(&mut backend, &store, offset).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            oldest(&mut backend, &store, offset).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn live_bytes_rejects_a_tree_deeper_than_the_limit() {
+        let (mut backend, mut store) = store();
+        let leaf = write_leaf(
+            &mut backend,
+            &mut store,
+            &LeafNode {
+                entries: vec![entry("a", 0)],
+            },
+        );
+        let mut root = leaf;
+        for _ in 0..=MAX_TREE_DEPTH {
+            let node = InternalNode {
+                separators: vec!["z".into()],
+                children: vec![root, leaf],
+            };
+            root = store
+                .alloc_write(
+                    &mut backend,
+                    PageKind::TreeInternal,
+                    GENERATION,
+                    0,
+                    &node.encode().unwrap(),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            live_bytes(&mut backend, &store, root).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn live_bytes_rejects_entry_data_outside_the_file() {
+        let (mut backend, mut store) = store();
+        let leaf = write_leaf(
+            &mut backend,
+            &mut store,
+            &LeafNode {
+                entries: vec![TreeEntry {
+                    name: PassName::new("a"),
+                    modified_at: 0,
+                    offset: crate::DATA_START,
+                    length: u64::MAX,
+                }],
+            },
+        );
+
+        assert_eq!(
+            live_bytes(&mut backend, &store, leaf).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
     }

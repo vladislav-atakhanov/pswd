@@ -187,8 +187,12 @@ fn run() -> Result<()> {
             let mut storage = open(&args.path, &master)?;
             let file_size = std::fs::metadata(args.path.as_ref())?.len();
             let live = storage.live_bytes()?;
-            let garbage = file_size - live;
-            let percent = (garbage as u128 * 100 / file_size as u128) as u64;
+            let garbage = file_size.saturating_sub(live);
+            let percent = if file_size == 0 {
+                0
+            } else {
+                (garbage as u128 * 100 / file_size as u128) as u64
+            };
             println!("Garbage: {garbage} / {file_size} ({percent}%)");
             Ok(())
         }
