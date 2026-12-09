@@ -634,7 +634,8 @@ fn display_entry(
     } else {
         let mut content = Password::default();
         reader.read_to_string(&mut content)?;
-        Ok(Some(colors::data(&content).to_string()))
+        // Trim before coloring: the ANSI prefix/suffix would defeat a later trim.
+        Ok(Some(colors::data(content.trim()).to_string()))
     }
 }
 
@@ -968,11 +969,11 @@ mod tests {
     }
 
     #[test]
-    fn display_entry_returns_content_for_non_clip_show() {
+    fn display_entry_returns_trimmed_content_for_non_clip_show() {
         let vault = temp_path("display.pswd");
-        let mut storage = make_storage(&vault, b"original\n");
+        let mut storage = make_storage(&vault, b"  original  \n");
         let message = display_entry(&mut storage, "test.txt", None, 0).unwrap();
-        assert_eq!(message, Some("original\n".to_owned()));
+        assert_eq!(message, Some("original".to_owned()));
         let _ = fs::remove_file(&vault);
     }
 
