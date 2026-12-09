@@ -83,6 +83,10 @@ impl StorageBackend for FaultBackend {
         self.inner.sync()
     }
 
+    fn truncate(&mut self, len: u64) -> Result<()> {
+        self.inner.truncate(len)
+    }
+
     fn len(&self) -> Result<u64> {
         self.inner.len()
     }

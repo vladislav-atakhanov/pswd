@@ -328,6 +328,7 @@ impl<B: StorageBackend> Storage<B> {
         reader: &mut impl Read,
         modified_at: u32,
     ) -> Result<()> {
+        let rollback = self.backend.len()?;
         let (data, content_hash) =
             data::write_from_reader(&mut self.backend, &self.header.vault_key, reader)?;
         let existing = self.entry(name)?;
@@ -338,6 +339,8 @@ impl<B: StorageBackend> Storage<B> {
         {
             let (existing_length, existing_hash) = data::hash_reader(&mut self.read_entry(entry)?)?;
             if existing_length == data.length && existing_hash == content_hash {
+                self.backend.truncate(rollback)?;
+                self.backend.seek(SeekFrom::Start(rollback))?;
                 return Ok(());
             }
         }
@@ -780,6 +783,20 @@ mod tests {
     }
 
     #[test]
+    fn noop_insert_of_empty_entry_keeps_storage_bytes() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"".as_slice(), Duration::ZERO)
+            .unwrap();
+        let bytes_before = into_bytes_ref(&storage);
+        storage
+            .insert("alpha", &mut b"".as_slice(), Duration::ZERO)
+            .unwrap();
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+        assert_eq!(read_to_string(storage.read("alpha").unwrap()), "");
+    }
+
+    #[test]
     fn storage_remove_and_not_found() {
         let mut storage = new_vault();
         storage
@@ -831,7 +848,7 @@ mod tests {
             .unwrap();
         assert_eq!(storage.generation(), generation_before);
         assert_eq!(storage.root(), root_before);
-        assert!(into_bytes_ref(&storage).starts_with(&bytes_before));
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
 
         storage
             .insert("Alpha", &mut b"two".as_slice(), Duration::from_secs(60))
