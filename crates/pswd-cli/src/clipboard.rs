@@ -40,13 +40,21 @@ pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<()> {
     if delay_secs > 0 {
         let exe = std::env::current_exe()?;
         let hash = sha256(text);
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("clear-clipboard")
             .arg(format!("--time={}", delay_secs))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Don't inherit the console: the sleeper would keep its window open.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn()?;
         child
             .stdin
             .take()
