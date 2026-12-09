@@ -13,7 +13,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use args::PswdArgs;
@@ -138,16 +138,35 @@ fn storage_info(path: &StoragePath, master: &Password) -> Result<()> {
     Ok(())
 }
 
-fn list_entry_names(path: &StoragePath, master: &Password) -> Result<Vec<String>> {
+fn list_entries(path: &StoragePath, master: &Password) -> Result<Vec<(String, Duration)>> {
     let _lock = lock_storage_shared(path)?;
     let mut storage = open(path, master)?;
-    Ok(storage
+    let mut entries: Vec<_> = storage
         .search("")?
         .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| is_storage_name(name.as_str()))
-        .map(|name| display_name(name.as_str()).to_owned())
-        .collect())
+        .filter(|(name, _)| is_storage_name(name.as_str()))
+        .map(|(name, modified)| (display_name(name.as_str()).to_owned(), modified))
+        .collect();
+    // Oldest first, so the most likely forgotten entries surface at the top.
+    entries.sort_by_key(|(_, modified)| *modified);
+    Ok(entries)
+}
+
+fn format_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn strip_age(value: &str) -> &str {
+    value.rsplit_once('\t').map_or(value, |(name, _)| name)
 }
 
 fn show_entry(
@@ -348,13 +367,20 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         eprintln!("{}", BANNER.cyan());
     }
     let master = storage_password(path)?;
-    let names = list_entry_names(path, &master)?;
-    let picked = match fzf::pick_or_new(&names, Some("Entry: "))? {
+    let entries = list_entries(path, &master)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?;
+    let candidates: Vec<_> = entries
+        .iter()
+        .map(|(name, modified)| format!("{name}\t{}", format_age(now.saturating_sub(*modified))))
+        .collect();
+    let picked = match fzf::pick_or_new(&candidates, Some("Entry: "))? {
         fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
         fzf::Pick::StorageActions => return storage_actions(path, &master),
         fzf::Pick::Cancelled => return Ok(()),
     };
-    let name = storage_name(&picked);
+    let name = storage_name(strip_age(&picked));
     let exists = {
         let _lock = lock_storage_shared(path)?;
         let mut storage = open(path, &master)?;
@@ -684,6 +710,27 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn format_age_uses_only_the_largest_unit() {
+        let age = |secs| format_age(Duration::from_secs(secs));
+        assert_eq!(age(59), "59s");
+        assert_eq!(age(60), "1m");
+        assert_eq!(age(59 * 60), "59m");
+        assert_eq!(age(60 * 60), "1h");
+        assert_eq!(age(23 * 3_600), "23h");
+        assert_eq!(age(24 * 3_600), "1d");
+        assert_eq!(age(100 * 86_400), "100d");
+        assert_eq!(age(400 * 86_400), "400d");
+    }
+
+    #[test]
+    fn strip_age_drops_the_last_tab_field() {
+        assert_eq!(strip_age("mail\t2h"), "mail");
+        assert_eq!(strip_age("newname"), "newname");
+        // Names may contain tabs; only the age suffix after the LAST tab is dropped.
+        assert_eq!(strip_age("a\tb\t5m"), "a\tb");
     }
 
     #[test]

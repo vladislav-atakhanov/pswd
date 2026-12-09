@@ -13,10 +13,15 @@ fn run_fzf(
     prompt: Option<&str>,
     expect: Option<&str>,
     header: Option<&str>,
+    name_field: bool,
 ) -> io::Result<(Option<i32>, String)> {
     let mut command = Command::new("fzf");
     if print_query {
         command.arg("--print-query");
+    }
+    if name_field {
+        command.arg("--delimiter=\\t");
+        command.arg("--nth=1");
     }
     if let Some(expect) = expect {
         command.arg(format!("--expect={expect}"));
@@ -63,7 +68,7 @@ fn run_fzf(
 /// Runs fzf over the candidates and returns the chosen one.
 /// `None` means cancelled (Esc/Ctrl-C) or nothing matched.
 pub fn pick(candidates: &[String], prompt: Option<&str>) -> io::Result<Option<String>> {
-    let (code, stdout) = run_fzf(candidates, false, prompt, None, Some(HINT_PICK))?;
+    let (code, stdout) = run_fzf(candidates, false, prompt, None, Some(HINT_PICK), false)?;
     match code {
         Some(0) => Ok(Some(stdout.trim_end_matches(['\n', '\r']).to_owned())),
         _ => Ok(None),
@@ -88,6 +93,7 @@ pub fn pick_or_new(candidates: &[String], prompt: Option<&str>) -> io::Result<Pi
         prompt,
         Some("ctrl-x,ctrl-o"),
         Some(HINT_PICK_OR_NEW),
+        true,
     )?;
     Ok(parse_pick(&stdout, code))
 }
