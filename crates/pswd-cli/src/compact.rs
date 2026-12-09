@@ -32,11 +32,8 @@ fn compact_with_kdf(
 
     let mut tmp: PathBuf = path.to_owned();
     tmp.as_mut_os_string().push(".new");
-    if let Err(e) = fs::remove_file(&tmp)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e);
-    }
+    // Never delete a pre-existing `.new`: it may be someone else's file. A stale
+    // temp from a crash must be removed by hand.
     let new_file = create_private_new(&tmp)?;
     let result = (|| {
         let mut new = match kdf_parameters {
@@ -147,22 +144,21 @@ mod tests {
     }
 
     #[test]
-    fn compact_preserves_entry_and_removes_tmp() {
+    fn compact_refuses_to_touch_existing_new_file() {
         let path = temp_path("vault.pswd");
         let tmp = tmp_path(&path);
         clean(&path);
         let master = master_password();
 
         insert_garbage(&path, MASTER);
-        fs::write(&tmp, b"stale temporary file").unwrap();
-        compact_with_kdf(
-            &path.to_string_lossy().parse().unwrap(),
-            &master,
-            Some(TEST_KDF),
-        )
-        .unwrap();
+        fs::write(&tmp, b"important file").unwrap();
+        let storage_path = path.to_string_lossy().parse().unwrap();
+        let err = compact_with_kdf(&storage_path, &master, Some(TEST_KDF)).unwrap_err();
 
-        assert!(!tmp.exists());
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&tmp).unwrap(), b"important file");
+
+        // The vault itself is untouched and still opens.
         let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
         let names: Vec<_> = storage
             .search("")
@@ -171,10 +167,6 @@ mod tests {
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["alpha"]);
-        let mut reader = storage.read("alpha").unwrap();
-        let mut content = String::new();
-        reader.read_to_string(&mut content).unwrap();
-        assert_eq!(content.as_bytes(), vec![7u8; 128]);
         drop(storage);
         clean(&path);
     }
