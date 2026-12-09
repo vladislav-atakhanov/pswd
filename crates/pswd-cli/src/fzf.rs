@@ -3,10 +3,21 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn run_fzf(candidates: &[String], print_query: bool) -> io::Result<(Option<i32>, String)> {
+fn run_fzf(
+    candidates: &[String],
+    print_query: bool,
+    prompt: Option<&str>,
+    expect: Option<&str>,
+) -> io::Result<(Option<i32>, String)> {
     let mut command = Command::new("fzf");
     if print_query {
         command.arg("--print-query");
+    }
+    if let Some(expect) = expect {
+        command.arg(format!("--expect={expect}"));
+    }
+    if let Some(prompt) = prompt {
+        command.arg(format!("--prompt={prompt}"));
     }
     let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
@@ -43,8 +54,8 @@ fn run_fzf(candidates: &[String], print_query: bool) -> io::Result<(Option<i32>,
 
 /// Runs fzf over the candidates and returns the chosen one.
 /// `None` means cancelled (Esc/Ctrl-C) or nothing matched.
-pub fn pick(candidates: &[String]) -> io::Result<Option<String>> {
-    let (code, stdout) = run_fzf(candidates, false)?;
+pub fn pick(candidates: &[String], prompt: Option<&str>) -> io::Result<Option<String>> {
+    let (code, stdout) = run_fzf(candidates, false, prompt, None)?;
     match code {
         Some(0) => Ok(Some(stdout.trim_end_matches(['\n', '\r']).to_owned())),
         _ => Ok(None),
@@ -58,16 +69,26 @@ pub enum Pick {
     Cancelled,
 }
 
-/// Runs fzf with `--print-query`: a typed query with no selection becomes `New`.
-pub fn pick_or_new(candidates: &[String]) -> io::Result<Pick> {
-    let (code, stdout) = run_fzf(candidates, true)?;
+/// Runs fzf with `--print-query` and `--expect=ctrl-n`: Enter selects the
+/// highlighted entry, Ctrl-N accepts the typed query as a new name even when
+/// it fuzzy-matches an existing one.
+pub fn pick_or_new(candidates: &[String], prompt: Option<&str>) -> io::Result<Pick> {
+    let (code, stdout) = run_fzf(candidates, true, prompt, Some("ctrl-n"))?;
     Ok(parse_pick(&stdout, code))
 }
 
 fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
     let mut lines = stdout.lines();
     let query = lines.next().unwrap_or("").trim();
+    let key = lines.next().unwrap_or("").trim();
     let selected = lines.next().unwrap_or("").trim();
+    if key == "ctrl-n" {
+        return if query.is_empty() {
+            Pick::Cancelled
+        } else {
+            Pick::New(query.to_owned())
+        };
+    }
     match code {
         Some(0) => {
             if !selected.is_empty() {
@@ -96,7 +117,7 @@ mod tests {
     #[test]
     fn parse_pick_exit0_query_and_selection_selects() {
         assert_eq!(
-            parse_pick("query\nselected\n", Some(0)),
+            parse_pick("query\n\nselected\n", Some(0)),
             Pick::Selected("selected".to_owned())
         );
     }
@@ -104,7 +125,7 @@ mod tests {
     #[test]
     fn parse_pick_exit0_empty_selection_with_query_is_new() {
         assert_eq!(
-            parse_pick("newname\n\n", Some(0)),
+            parse_pick("newname\n\n\n", Some(0)),
             Pick::New("newname".to_owned())
         );
     }
@@ -112,23 +133,37 @@ mod tests {
     #[test]
     fn parse_pick_exit1_with_query_is_new() {
         assert_eq!(
-            parse_pick("newname\n", Some(1)),
+            parse_pick("newname\n\n", Some(1)),
             Pick::New("newname".to_owned())
         );
     }
 
     #[test]
     fn parse_pick_exit1_empty_query_is_cancelled() {
-        assert_eq!(parse_pick("\n", Some(1)), Pick::Cancelled);
+        assert_eq!(parse_pick("\n\n", Some(1)), Pick::Cancelled);
     }
 
     #[test]
     fn parse_pick_exit130_with_query_is_cancelled() {
-        assert_eq!(parse_pick("newname\n", Some(130)), Pick::Cancelled);
+        assert_eq!(parse_pick("newname\n\n", Some(130)), Pick::Cancelled);
     }
 
     #[test]
     fn parse_pick_exit0_both_empty_is_cancelled() {
-        assert_eq!(parse_pick("\n\n", Some(0)), Pick::Cancelled);
+        assert_eq!(parse_pick("\n\n\n", Some(0)), Pick::Cancelled);
+    }
+
+    #[test]
+    fn parse_pick_ctrl_n_accepts_query_over_selection() {
+        // "mai" fuzzy-matches "mail", but Ctrl-N means: create "mai".
+        assert_eq!(
+            parse_pick("mai\nctrl-n\nmail\n", Some(0)),
+            Pick::New("mai".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_pick_ctrl_n_empty_query_is_cancelled() {
+        assert_eq!(parse_pick("\nctrl-n\nmail\n", Some(0)), Pick::Cancelled);
     }
 }

@@ -20,8 +20,8 @@ use args::PswdArgs;
 use clap::Parser;
 use pswd_core::{PassName, Password, Storage};
 use utils::{
-    create_private_new, display_name, is_storage_name, lock_storage, lock_storage_shared, open,
-    open_write, storage_name, storage_password,
+    StoragePath, create_private_new, display_name, is_storage_name, lock_storage,
+    lock_storage_shared, open, open_write, storage_name, storage_password,
 };
 
 fn main() {
@@ -34,7 +34,10 @@ fn main() {
 fn run() -> Result<()> {
     let args = PswdArgs::parse();
     use args::Commands::*;
-    match args.command {
+    let Some(command) = args.command else {
+        return interactive(&args.path, args.timeout);
+    };
+    match command {
         Init { storage } => init::init(&storage.unwrap_or(args.path)),
         Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
         Recover { storage } => compact::recover(&storage.unwrap_or(args.path)),
@@ -61,67 +64,17 @@ fn run() -> Result<()> {
             let old = storage_name(&old);
             let new = storage_name(&new);
             let master = storage_password(&args.path)?;
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open_write(&args.path, &master)?;
-            if !force
-                && PassName::new(new.as_str()) != PassName::new(old.as_str())
-                && storage.exists(&new)?
-            {
-                return Err(Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!("{} already exists", display_name(&new)),
-                ));
-            }
-            storage.rename(&old, &new)?;
-            Ok(())
+            rename_entry(&args.path, &master, &old, &new, force)
         }
         Remove { name, force } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open_write(&args.path, &master)?;
-            storage.remove(&name).or_else(|e| {
-                if force && e.kind() == ErrorKind::NotFound {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })?;
-            Ok(())
+            remove_entry(&args.path, &master, &name, force)
         }
         Show { name, clip, yes } => {
             let master = storage_password(&args.path)?;
-            let name = if let Some(name) = name {
-                storage_name(&name)
-            } else {
-                // Read candidates, then release the lock while fzf is interactive.
-                let names: Vec<String> = {
-                    let _lock = lock_storage_shared(&args.path)?;
-                    let mut storage = open(&args.path, &master)?;
-                    storage
-                        .search("")?
-                        .into_iter()
-                        .map(|(name, _)| name)
-                        .filter(|name| is_storage_name(name.as_str()))
-                        .map(|name| display_name(name.as_str()).to_owned())
-                        .collect()
-                };
-                if names.is_empty() {
-                    return Err(missing_entry(""));
-                }
-                let Some(selected) = fzf::pick(&names)? else {
-                    return Ok(());
-                };
-                storage_name(&selected)
-            };
-
-            if clip.is_none() && !yes && !confirm_display(display_name(&name))? {
-                return Ok(());
-            }
-
-            let _lock = lock_storage_shared(&args.path)?;
-            let mut storage = open(&args.path, &master)?;
-            display_entry(&mut storage, &name, clip, args.timeout)
+            let name = storage_name(&name);
+            show_entry(&args.path, &master, args.timeout, &name, clip, yes)
         }
         Generate {
             name,
@@ -133,42 +86,17 @@ fn run() -> Result<()> {
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            // Declining only suppresses printing; the password is still generated and stored.
-            let show = clip || yes || confirm_display(display_name(&name))?;
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open_write(&args.path, &master)?;
-            let exists = storage.exists(&name)?;
-            if !force && exists {
-                return already_exists(display_name(&name));
-            }
-            let password = generate::generate_password(length, true, !no_symbols)?;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(Error::other)?;
-            if exists {
-                storage.replace_first_line(&name, &password, now)?;
-            } else {
-                let mut content = password.clone();
-                content.push('\n');
-                storage.insert(&name, &mut content.as_bytes(), now)?;
-            }
-            if clip {
-                clipboard::copy(display_name(&name), &password, args.timeout)
-            } else {
-                if show {
-                    println!(
-                        "The generated password for {} is: {}",
-                        colors::password(display_name(&name)),
-                        colors::data(&password)
-                    );
-                } else {
-                    println!(
-                        "The generated password for {} was saved.",
-                        colors::password(display_name(&name))
-                    );
-                }
-                Ok(())
-            }
+            generate_entry(
+                &args.path,
+                &master,
+                args.timeout,
+                &name,
+                length,
+                no_symbols,
+                clip,
+                force,
+                yes,
+            )
         }
         Insert {
             name,
@@ -177,44 +105,12 @@ fn run() -> Result<()> {
         } => {
             let name = storage_name(&name);
             let master = storage_password(&args.path)?;
-            let content = read_insert_content(display_name(&name), multiline)?;
-            let _lock = lock_storage(&args.path)?;
-            let mut storage = open_write(&args.path, &master)?;
-            if !force && storage.exists(&name)? {
-                return already_exists(display_name(&name));
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(Error::other)?;
-            storage.insert(&name, &mut content.as_bytes(), now)?;
-            Ok(())
+            insert_entry(&args.path, &master, &name, multiline, force)
         }
 
         Edit { name } => {
             let master = storage_password(&args.path)?;
-            let name = if let Some(name) = name {
-                storage_name(&name)
-            } else {
-                // Read candidates, then release the lock while fzf is interactive.
-                // Empty names still open fzf so the user can type a new name.
-                let names: Vec<String> = {
-                    let _lock = lock_storage_shared(&args.path)?;
-                    let mut storage = open(&args.path, &master)?;
-                    storage
-                        .search("")?
-                        .into_iter()
-                        .map(|(name, _)| name)
-                        .filter(|name| is_storage_name(name.as_str()))
-                        .map(|name| display_name(name.as_str()).to_owned())
-                        .collect()
-                };
-                match fzf::pick_or_new(&names)? {
-                    fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => {
-                        storage_name(&selected)
-                    }
-                    fzf::Pick::Cancelled => return Ok(()),
-                }
-            };
+            let name = storage_name(&name);
             let _lock = lock_storage(&args.path)?;
             let mut storage = open_write(&args.path, &master)?;
             edit_entry(&mut storage, &name)
@@ -235,6 +131,259 @@ fn run() -> Result<()> {
             Ok(())
         }
         ClearClipboard { time } => clipboard::clear(time),
+    }
+}
+
+fn list_entry_names(path: &StoragePath, master: &Password) -> Result<Vec<String>> {
+    let _lock = lock_storage_shared(path)?;
+    let mut storage = open(path, master)?;
+    Ok(storage
+        .search("")?
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| is_storage_name(name.as_str()))
+        .map(|name| display_name(name.as_str()).to_owned())
+        .collect())
+}
+
+fn show_entry(
+    path: &StoragePath,
+    master: &Password,
+    timeout: u64,
+    name: &str,
+    clip: Option<NonZeroUsize>,
+    yes: bool,
+) -> Result<()> {
+    if clip.is_none() && !yes && !confirm_display(display_name(name))? {
+        return Ok(());
+    }
+
+    let _lock = lock_storage_shared(path)?;
+    let mut storage = open(path, master)?;
+    display_entry(&mut storage, name, clip, timeout)
+}
+
+fn generate_entry(
+    path: &StoragePath,
+    master: &Password,
+    timeout: u64,
+    name: &str,
+    length: NonZeroUsize,
+    no_symbols: bool,
+    clip: bool,
+    force: bool,
+    yes: bool,
+) -> Result<()> {
+    // Declining only suppresses printing; the password is still generated and stored.
+    let show = clip || yes || confirm_display(display_name(name))?;
+    let _lock = lock_storage(path)?;
+    let mut storage = open_write(path, master)?;
+    let exists = storage.exists(name)?;
+    if !force && exists {
+        return already_exists(display_name(name));
+    }
+    let password = generate::generate_password(length, true, !no_symbols)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?;
+    if exists {
+        storage.replace_first_line(name, &password, now)?;
+    } else {
+        let mut content = password.clone();
+        content.push('\n');
+        storage.insert(name, &mut content.as_bytes(), now)?;
+    }
+    if clip {
+        clipboard::copy(display_name(name), &password, timeout)
+    } else {
+        if show {
+            println!(
+                "The generated password for {} is: {}",
+                colors::password(display_name(name)),
+                colors::data(&password)
+            );
+        } else {
+            println!(
+                "The generated password for {} was saved.",
+                colors::password(display_name(name))
+            );
+        }
+        Ok(())
+    }
+}
+
+fn insert_entry(
+    path: &StoragePath,
+    master: &Password,
+    name: &str,
+    multiline: bool,
+    force: bool,
+) -> Result<()> {
+    let content = read_insert_content(display_name(name), multiline)?;
+    let _lock = lock_storage(path)?;
+    let mut storage = open_write(path, master)?;
+    if !force && storage.exists(name)? {
+        return already_exists(display_name(name));
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?;
+    storage.insert(name, &mut content.as_bytes(), now)?;
+    Ok(())
+}
+
+fn rename_entry(
+    path: &StoragePath,
+    master: &Password,
+    old: &str,
+    new: &str,
+    force: bool,
+) -> Result<()> {
+    let _lock = lock_storage(path)?;
+    let mut storage = open_write(path, master)?;
+    if !force && PassName::new(new) != PassName::new(old) && storage.exists(new)? {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} already exists", display_name(new)),
+        ));
+    }
+    storage.rename(old, new)?;
+    Ok(())
+}
+
+fn remove_entry(path: &StoragePath, master: &Password, name: &str, force: bool) -> Result<()> {
+    let _lock = lock_storage(path)?;
+    let mut storage = open_write(path, master)?;
+    storage.remove(name).or_else(|e| {
+        if force && e.kind() == ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    })?;
+    Ok(())
+}
+
+const ACTION_COPY: &str = "Copy first line";
+const ACTION_SHOW: &str = "Show password";
+const ACTION_EDIT: &str = "Edit in $EDITOR";
+const ACTION_CREATE: &str = "Create in $EDITOR";
+const ACTION_GENERATE: &str = "Generate new password";
+const ACTION_GENERATE_COPY: &str = "Generate and copy";
+const ACTION_INSERT: &str = "Insert password";
+const ACTION_RENAME: &str = "Rename";
+const ACTION_REMOVE: &str = "Remove";
+const ACTION_CANCEL: &str = "Cancel";
+
+fn actions_for(exists: bool) -> Vec<String> {
+    if exists {
+        vec![
+            ACTION_COPY.to_owned(),
+            ACTION_SHOW.to_owned(),
+            ACTION_EDIT.to_owned(),
+            ACTION_GENERATE.to_owned(),
+            ACTION_RENAME.to_owned(),
+            ACTION_REMOVE.to_owned(),
+            ACTION_CANCEL.to_owned(),
+        ]
+    } else {
+        vec![
+            ACTION_GENERATE_COPY.to_owned(),
+            ACTION_CREATE.to_owned(),
+            ACTION_INSERT.to_owned(),
+            ACTION_CANCEL.to_owned(),
+        ]
+    }
+}
+
+fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
+    if !io::stdin().is_terminal() {
+        return Err(Error::other(
+            "interactive mode requires a terminal; use a subcommand (e.g. `pswd show`)",
+        ));
+    }
+    let master = storage_password(path)?;
+    let names = list_entry_names(path, &master)?;
+    let picked = match fzf::pick_or_new(&names, Some("Entry: "))? {
+        fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
+        fzf::Pick::Cancelled => return Ok(()),
+    };
+    let name = storage_name(&picked);
+    let exists = {
+        let _lock = lock_storage_shared(path)?;
+        let mut storage = open(path, &master)?;
+        storage.exists(&name)?
+    };
+    let Some(choice) = fzf::pick(
+        &actions_for(exists),
+        Some(&format!("{}: ", display_name(&name))),
+    )?
+    else {
+        return Ok(());
+    };
+    match choice.as_str() {
+        ACTION_COPY => show_entry(
+            path,
+            &master,
+            timeout,
+            &name,
+            Some(NonZeroUsize::new(1).unwrap()),
+            false,
+        ),
+        ACTION_SHOW => show_entry(path, &master, timeout, &name, None, true),
+        ACTION_EDIT | ACTION_CREATE => {
+            let _lock = lock_storage(path)?;
+            let mut storage = open_write(path, &master)?;
+            edit_entry(&mut storage, &name)
+        }
+        ACTION_GENERATE_COPY => generate_entry(
+            path,
+            &master,
+            timeout,
+            &name,
+            NonZeroUsize::new(24).unwrap(),
+            false,
+            true,
+            true,
+            true,
+        ),
+        ACTION_GENERATE => {
+            if exists && !confirm(&format!("Replace password for {}", display_name(&name)))? {
+                return Ok(());
+            }
+            // force+yes: overwrite already confirmed (or new entry); copy to clipboard
+            generate_entry(
+                path,
+                &master,
+                timeout,
+                &name,
+                NonZeroUsize::new(24).unwrap(),
+                false,
+                true,
+                true,
+                true,
+            )
+        }
+        ACTION_INSERT => insert_entry(path, &master, &name, false, true),
+        ACTION_RENAME => {
+            eprint!("New name for {}: ", display_name(&name));
+            io::stderr().flush()?;
+            let mut new_name = String::new();
+            io::stdin().read_line(&mut new_name)?;
+            let new_name = new_name.trim();
+            if new_name.is_empty() {
+                return Ok(());
+            }
+            rename_entry(path, &master, &name, &storage_name(new_name), false)
+        }
+        ACTION_REMOVE => {
+            if !confirm(&format!("Remove {}", display_name(&name)))? {
+                return Ok(());
+            }
+            remove_entry(path, &master, &name, false)
+        }
+        ACTION_CANCEL => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -263,18 +412,20 @@ fn display_entry(
     }
 }
 
-fn confirm_display(name: &str) -> Result<bool> {
+fn confirm(prompt: &str) -> Result<bool> {
     if !io::stdin().is_terminal() {
-        return Err(Error::other(
-            "Refusing to display a password without a terminal; use --yes to confirm",
-        ));
+        return Err(Error::other("Refusing to confirm without a terminal"));
     }
 
-    eprint!("Display password for {name} on screen? [y/N] ");
+    eprint!("{prompt}? [y/N] ");
     io::stderr().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES"))
+}
+
+fn confirm_display(name: &str) -> Result<bool> {
+    confirm(&format!("Display password for {name} on screen"))
 }
 
 fn missing_entry(target: &str) -> Error {
@@ -515,6 +666,38 @@ mod tests {
             resolve_editor(some("  "), some(""), Some("notepad.exe")),
             Some("notepad.exe".to_string())
         );
+    }
+
+    #[test]
+    fn actions_for_existing_offers_copy_first_and_destructive_actions() {
+        let actions = actions_for(true);
+        assert_eq!(actions.first().map(String::as_str), Some("Copy first line"));
+        for expected in ["Show password", "Rename", "Remove", "Cancel"] {
+            assert!(actions.iter().any(|a| a == expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn actions_for_new_offers_create_insert_generate_only() {
+        let actions = actions_for(false);
+        assert_eq!(
+            actions.first().map(String::as_str),
+            Some("Generate and copy")
+        );
+        for expected in ["Create in $EDITOR", "Insert password"] {
+            assert!(actions.iter().any(|a| a == expected), "missing {expected}");
+        }
+        for unexpected in [
+            "Copy first line",
+            "Show password",
+            "Remove",
+            "Generate new password",
+        ] {
+            assert!(
+                !actions.iter().any(|a| a == unexpected),
+                "unexpected {unexpected}"
+            );
+        }
     }
 
     #[test]

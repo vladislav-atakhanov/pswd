@@ -10,7 +10,7 @@ pub(crate) struct PswdArgs {
     pub(crate) path: StoragePath,
 
     #[command(subcommand)]
-    pub(crate) command: Commands,
+    pub(crate) command: Option<Commands>,
 
     #[arg(long, env = "PSWD_CLIP_TIME", global = true, default_value_t = 45)]
     pub(crate) timeout: u64,
@@ -18,9 +18,9 @@ pub(crate) struct PswdArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
-    /// Show an entry, or pick one with fzf when no name is given.
+    /// Show an entry.
     Show {
-        name: Option<String>,
+        name: String,
 
         #[arg(long)]
         yes: bool,
@@ -77,8 +77,8 @@ pub(crate) enum Commands {
         force: bool,
     },
 
-    /// Open an entry in $VISUAL/$EDITOR; pick with fzf or create it when nothing matches.
-    Edit { name: Option<String> },
+    /// Open an entry in $VISUAL/$EDITOR, creating it if it does not exist.
+    Edit { name: String },
 
     /// Remove existing password or directory, optionally forcefully.
     #[command(name = "rm", aliases=["remove", "delete"])]
@@ -132,42 +132,42 @@ mod tests {
     }
 
     #[test]
-    fn show_parses_optional_name_and_clip() {
+    fn show_parses_required_name_and_clip() {
         use crate::args::Commands;
-        let args = PswdArgs::try_parse_from(["pswd", "show"]).unwrap();
-        assert!(matches!(
-            args.command,
-            Commands::Show {
-                name: None,
-                clip: None,
-                yes: false
-            }
-        ));
+        assert!(PswdArgs::try_parse_from(["pswd", "show"]).is_err());
 
-        let args = PswdArgs::try_parse_from(["pswd", "show", "--clip"]).unwrap();
+        let args = PswdArgs::try_parse_from(["pswd", "show", "mail", "--clip"]).unwrap();
         assert!(
-            matches!(args.command, Commands::Show { name: None, clip: Some(n), yes: false } if n.get() == 1)
+            matches!(args.command, Some(Commands::Show { name, clip: Some(n), yes: false }) if name == "mail" && n.get() == 1)
         );
 
         let args = PswdArgs::try_parse_from(["pswd", "show", "mail", "--clip=2"]).unwrap();
         assert!(
-            matches!(args.command, Commands::Show { name: Some(name), clip: Some(n), yes: false } if name == "mail" && n.get() == 2)
+            matches!(args.command, Some(Commands::Show { name, clip: Some(n), yes: false }) if name == "mail" && n.get() == 2)
         );
 
-        let args = PswdArgs::try_parse_from(["pswd", "show", "--yes"]).unwrap();
-        assert!(matches!(args.command, Commands::Show { yes: true, .. }));
+        let args = PswdArgs::try_parse_from(["pswd", "show", "mail", "--yes"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Show { yes: true, .. })
+        ));
     }
 
     #[test]
-    fn edit_parses_optional_name() {
+    fn edit_parses_required_name() {
         use crate::args::Commands;
-        let args = PswdArgs::try_parse_from(["pswd", "edit"]).unwrap();
-        assert!(matches!(args.command, Commands::Edit { name: None }));
+        assert!(PswdArgs::try_parse_from(["pswd", "edit"]).is_err());
 
         let args = PswdArgs::try_parse_from(["pswd", "edit", "mail"]).unwrap();
         assert!(matches!(
             args.command,
-            Commands::Edit { name: Some(name) } if name == "mail"
+            Some(Commands::Edit { name }) if name == "mail"
         ));
+    }
+
+    #[test]
+    fn bare_invocation_parses_without_command() {
+        let args = PswdArgs::try_parse_from(["pswd"]).unwrap();
+        assert!(args.command.is_none());
     }
 }
