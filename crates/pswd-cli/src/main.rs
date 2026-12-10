@@ -466,38 +466,54 @@ const STORAGE_COMPACT: &str = "Compact storage";
 const STORAGE_CHANGE_MASTER: &str = "Change master password";
 const STORAGE_RECOVER: &str = "Recover previous snapshot";
 const STORAGE_LOCK: &str = "Lock storage";
+const STORAGE_QUIT: &str = "Quit";
 
-/// Returns whether the in-memory master password is stale (so the caller must
-/// ask for it again before the next action) and an optional footer message.
-fn storage_actions(path: &StoragePath, master: &Password) -> Result<(bool, Option<String>)> {
+enum StorageOutcome {
+    /// Stay unlocked with an optional footer message.
+    Continue(Option<String>),
+    /// Forget the master password and ask for it again, with an optional footer message.
+    Lock(Option<String>),
+    /// Leave interactive mode.
+    Quit,
+}
+
+fn storage_actions(path: &StoragePath, master: &Password) -> Result<StorageOutcome> {
     let actions = [
         STORAGE_COMPACT,
         STORAGE_CHANGE_MASTER,
         STORAGE_RECOVER,
         STORAGE_LOCK,
+        STORAGE_QUIT,
         ACTION_CANCEL,
     ]
     .map(str::to_owned);
     let Some(choice) = fzf::pick(&actions, Some("Storage: "))? else {
-        return Ok((false, None));
+        return Ok(StorageOutcome::Continue(None));
     };
     match choice.as_str() {
         STORAGE_COMPACT => {
             let _lock = lock_storage(path)?;
             let message = compact::compact_with(path, master)?;
-            Ok((false, message))
+            Ok(StorageOutcome::Continue(message))
         }
-        STORAGE_CHANGE_MASTER => {
-            let message = init::init(path)?;
-            Ok((true, message))
-        }
+        STORAGE_CHANGE_MASTER => loop {
+            match init::init(path) {
+                Ok(Some(message)) => break Ok(StorageOutcome::Lock(Some(message))),
+                Ok(None) => break Ok(StorageOutcome::Lock(None)),
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) => {
+                    eprintln!("{e}. Try again.");
+                }
+                Err(e) => break Err(e),
+            }
+        },
         STORAGE_RECOVER => {
             let _lock = lock_storage(path)?;
             let message = compact::recover_with(path, master)?;
-            Ok((true, message))
+            Ok(StorageOutcome::Lock(message))
         }
-        STORAGE_LOCK => Ok((true, Some("Storage locked".to_owned()))),
-        _ => Ok((false, None)),
+        STORAGE_LOCK => Ok(StorageOutcome::Lock(Some("Storage locked".to_owned()))),
+        STORAGE_QUIT => Ok(StorageOutcome::Quit),
+        _ => Ok(StorageOutcome::Continue(None)),
     }
 }
 
@@ -551,8 +567,15 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     let (master, footer) = if fs::exists(path.as_ref())? {
         (unlock(&path)?, None)
     } else {
-        let (master, message) = init::create_new(&path)?;
-        (master, message)
+        loop {
+            match init::create_new(&path) {
+                Ok(created) => break created,
+                Err(e) if e.kind() == ErrorKind::InvalidInput => {
+                    eprintln!("{e}. Try again.");
+                }
+                Err(e) => return Err(e),
+            }
+        }
     };
     interactive_session(&path, timeout, master, footer)
 }
@@ -577,6 +600,19 @@ fn footer_text(message: &str) -> String {
     plain.trim().to_owned()
 }
 
+/// Transient fzf failures are reported in the footer; a missing fzf still
+/// ends the session because nothing can be picked without it.
+fn fzf_or_report<T>(result: Result<T>, footer: &mut Option<String>) -> Result<Option<T>> {
+    Ok(match result {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+        Err(e) => {
+            *footer = Some(footer_text(&format!("Error: {e}")));
+            None
+        }
+    })
+}
+
 fn interactive_session(
     path: &StoragePath,
     timeout: u64,
@@ -595,18 +631,33 @@ fn interactive_session(
             .map_err(Error::other)?;
         let candidates = entry_candidates(&entries, now);
         let (garbage, file_size) = storage_usage(path, master.as_ref().unwrap())?;
-        let picked = match fzf::pick_or_new(
-            &candidates,
-            Some("Entry: "),
-            percent(garbage, file_size),
-            footer.as_deref(),
-        )? {
+        let Some(picked) = fzf_or_report(
+            fzf::pick_or_new(
+                &candidates,
+                Some("Entry: "),
+                percent(garbage, file_size),
+                footer.as_deref(),
+            ),
+            &mut footer,
+        )?
+        else {
+            continue;
+        };
+        let picked = match picked {
             fzf::Pick::Selected(selected) | fzf::Pick::New(selected) => selected,
             fzf::Pick::StorageActions => {
-                let (lock, message) = storage_actions(path, master.as_ref().unwrap())?;
-                footer = message.map(|message| footer_text(&message));
-                if lock {
-                    master = None;
+                // A failed storage action (e.g. a wrong password while changing
+                // the master one) is reported without ending the session.
+                match storage_actions(path, master.as_ref().unwrap()) {
+                    Ok(StorageOutcome::Continue(message)) => {
+                        footer = message.map(|message| footer_text(&message));
+                    }
+                    Ok(StorageOutcome::Lock(message)) => {
+                        footer = message.map(|message| footer_text(&message));
+                        master = None;
+                    }
+                    Ok(StorageOutcome::Quit) => return Ok(()),
+                    Err(e) => footer = Some(footer_text(&format!("Error: {e}"))),
                 }
                 continue;
             }
@@ -628,9 +679,12 @@ fn interactive_session(
             let mut storage = open(path, master.as_ref().unwrap())?;
             storage.exists(&name)?
         };
-        let Some(choice) = fzf::pick(
-            &actions_for(exists),
-            Some(&format!("{}: ", display_name(&name))),
+        let Some(Some(choice)) = fzf_or_report(
+            fzf::pick(
+                &actions_for(exists),
+                Some(&format!("{}: ", display_name(&name))),
+            ),
+            &mut footer,
         )?
         else {
             continue;

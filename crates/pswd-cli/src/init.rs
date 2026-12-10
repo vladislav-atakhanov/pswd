@@ -9,8 +9,8 @@ use pswd_core::{Password, Storage, copy_all};
 use crate::{
     colors,
     utils::{
-        StoragePath, create_private_new, lock_storage, prompt_password, real_storage_path,
-        sync_parent_directory,
+        StoragePath, create_private_new, lock_storage, lock_storage_shared, prompt_password,
+        real_storage_path, sync_parent_directory,
     },
 };
 
@@ -18,13 +18,16 @@ fn get_master_password(r: &str, p: &str) -> Result<Password> {
     let password = prompt_password(r)?;
 
     if password.is_empty() {
-        return Err(Error::other("Password cannot be empty"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Password cannot be empty",
+        ));
     }
 
     let repeat = prompt_password(p)?;
 
     if password != repeat {
-        return Err(Error::other("Passwords don't match"));
+        return Err(Error::new(ErrorKind::InvalidInput, "Passwords don't match"));
     }
 
     Ok(password)
@@ -34,6 +37,15 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
         let old_master = prompt_password(msg)?;
+        // Validate the old password before asking for the new one twice, so a wrong
+        // password doesn't make the user retype the new password for nothing.
+        {
+            let _lock = lock_storage_shared(storage_path)?;
+            Storage::open(
+                OpenOptions::new().read(true).open(storage_path.as_ref())?,
+                &old_master,
+            )?;
+        }
         let msg = format!("New password for {}: ", colors::path(storage_path));
         let new_master = get_master_password(&msg, "Repeat new password: ")?;
         let _lock = lock_storage(storage_path)?;
