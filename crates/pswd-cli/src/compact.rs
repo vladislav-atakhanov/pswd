@@ -9,7 +9,8 @@ use pswd_core::{Password, Storage};
 use crate::{
     colors,
     utils::{
-        StoragePath, create_private_new, lock_storage, prompt_password, sync_parent_directory,
+        StoragePath, create_private_new, lock_storage, prompt_password, real_storage_path,
+        sync_parent_directory,
     },
 };
 
@@ -25,12 +26,12 @@ fn compact_with_kdf(
     master: &Password,
     kdf_parameters: Option<pswd_core::KdfParameters>,
 ) -> Result<Option<String>> {
-    let path = storage_path.as_ref();
-    let before = fs::metadata(path)?.len();
-    let file = OpenOptions::new().read(true).open(path)?;
+    let path = real_storage_path(storage_path.as_ref())?;
+    let before = fs::metadata(&path)?.len();
+    let file = OpenOptions::new().read(true).open(&path)?;
     let mut old = Storage::open(file, master)?;
 
-    let mut tmp: PathBuf = path.to_owned();
+    let mut tmp: PathBuf = path.clone();
     tmp.as_mut_os_string().push(".new");
     // Never delete a pre-existing `.new`: it may be someone else's file. A stale
     // temp from a crash must be removed by hand.
@@ -48,12 +49,13 @@ fn compact_with_kdf(
     }
     drop(old); // release source handle before rename (Windows can't replace an open file)
     let after = fs::metadata(&tmp)?.len();
-    if let Err(e) = fs::rename(&tmp, storage_path) {
+    // shortcut: only the named hard link is replaced, upgrade if that matters
+    if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     // Make the rename itself durable, not just the file contents.
-    sync_parent_directory(path)?;
+    sync_parent_directory(&path)?;
 
     Ok(Some(format!(
         "Compacted {} ({} -> {} bytes)",
@@ -330,6 +332,51 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         clean(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_keeps_symlink_and_updates_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let target = temp_path("symlink-target.pswd");
+        let alias_dir = temp_path("symlink-alias-dir");
+        let alias = alias_dir.join("vault.pswd");
+        clean(&target);
+        let _ = fs::remove_file(&alias);
+        let _ = fs::remove_dir_all(&alias_dir);
+        fs::create_dir(&alias_dir).unwrap();
+        insert_garbage(&target, MASTER);
+        symlink(&target, &alias).unwrap();
+
+        let master = master_password();
+        compact_with_kdf(
+            &alias.to_string_lossy().parse().unwrap(),
+            &master,
+            Some(TEST_KDF),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&alias).unwrap(), target);
+        let mut storage = Storage::open(fs::File::open(&target).unwrap(), &master).unwrap();
+        let names: Vec<_> = storage
+            .search("")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["alpha"]);
+        drop(storage);
+
+        let _ = fs::remove_file(&alias);
+        clean(&target);
+        let _ = fs::remove_dir_all(&alias_dir);
     }
 
     #[test]

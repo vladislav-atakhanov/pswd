@@ -111,6 +111,12 @@ pub fn create_private_new(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Resolves the vault path through symlinks so the temp file and the rename
+/// replace the real vault file, not the link pointing at it.
+pub fn real_storage_path(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()

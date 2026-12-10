@@ -9,7 +9,8 @@ use pswd_core::{Password, Storage, copy_all};
 use crate::{
     colors,
     utils::{
-        StoragePath, create_private_new, lock_storage, prompt_password, sync_parent_directory,
+        StoragePath, create_private_new, lock_storage, prompt_password, real_storage_path,
+        sync_parent_directory,
     },
 };
 
@@ -37,9 +38,10 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
         let new_master = get_master_password(&msg, "Repeat new password: ")?;
         let _lock = lock_storage(storage_path)?;
 
-        let old_file = OpenOptions::new().read(true).open(storage_path.as_ref())?;
+        let target = real_storage_path(storage_path.as_ref())?;
+        let old_file = OpenOptions::new().read(true).open(&target)?;
         let mut old = Storage::open(old_file, &old_master)?;
-        let mut tmp: PathBuf = storage_path.as_ref().to_owned();
+        let mut tmp: PathBuf = target.clone();
         tmp.as_mut_os_string().push(".new");
         // Never delete a pre-existing `.new`: it may be someone else's file. A stale
         // temp from a crash must be removed by hand.
@@ -53,11 +55,12 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
             return Err(e);
         }
         drop(old);
-        if let Err(e) = std::fs::rename(&tmp, storage_path) {
+        // shortcut: only the named hard link is replaced, upgrade if that matters
+        if let Err(e) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        sync_parent_directory(storage_path.as_ref())?;
+        sync_parent_directory(&target)?;
         Ok(Some(format!(
             "Master password changed for {}",
             colors::path(storage_path)
