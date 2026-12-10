@@ -501,6 +501,29 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<(bool, Optio
     }
 }
 
+/// Prompts until the password opens the storage, so a typo does not end an
+/// interactive session. Other failures (missing file, I/O) are returned.
+fn unlock_with(
+    path: &StoragePath,
+    mut prompt: impl FnMut() -> Result<Password>,
+) -> Result<Password> {
+    loop {
+        let master = prompt()?;
+        let _lock = lock_storage_shared(path)?;
+        match open(path, &master) {
+            Ok(_) => return Ok(master),
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                eprintln!("Wrong password, try again.");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn unlock(path: &StoragePath) -> Result<Password> {
+    unlock_with(path, || storage_password(path))
+}
+
 fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
     if !io::stdin().is_terminal() {
         return Err(Error::other(
@@ -526,7 +549,7 @@ fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         target
     };
     let (master, footer) = if fs::exists(path.as_ref())? {
-        (storage_password(&path)?, None)
+        (unlock(&path)?, None)
     } else {
         let (master, message) = init::create_new(&path)?;
         (master, message)
@@ -564,7 +587,7 @@ fn interactive_session(
     let mut footer = footer.map(|message| footer_text(&message));
     loop {
         if master.is_none() {
-            master = Some(storage_password(path)?);
+            master = Some(unlock(path)?);
         }
         let entries = list_entries(path, master.as_ref().unwrap())?;
         let now = SystemTime::now()
@@ -950,6 +973,25 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn unlock_retries_wrong_password_until_it_opens() {
+        let vault = temp_path("unlock.pswd");
+        make_storage(&vault, b"x");
+        let path: StoragePath = vault.to_string_lossy().parse().unwrap();
+        let passwords = ["wrong", "master"];
+        let mut attempts = 0;
+        let master = unlock_with(&path, || {
+            let value = passwords.get(attempts).expect("prompted too many times");
+            attempts += 1;
+            Ok(Password::from((*value).to_owned()))
+        })
+        .unwrap();
+        assert_eq!(master.as_str(), "master");
+        assert_eq!(attempts, 2);
+        let _ = fs::remove_file(PathBuf::from(format!("{}.lock", vault.display())));
+        let _ = fs::remove_file(&vault);
     }
 
     #[test]
