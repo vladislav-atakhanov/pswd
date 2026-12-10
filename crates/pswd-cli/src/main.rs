@@ -5,6 +5,7 @@ mod compact;
 mod fzf;
 mod generate;
 mod init;
+mod string_array;
 mod utils;
 
 use std::{
@@ -152,6 +153,22 @@ fn run() -> Result<()> {
             storage_info(&args.path, &master)
         }
         ClearClipboard { time } => clipboard::clear(time),
+        Import { file, force } => {
+            let master = storage_password(&args.path)?;
+            let _lock = lock_storage(&args.path)?;
+            let mut storage = open_write(&args.path, &master)?;
+            let skipped = match file {
+                Some(path) => import_entries(&mut storage, File::open(path)?, force)?,
+                None => {
+                    let stdin = io::stdin();
+                    import_entries(&mut storage, stdin.lock(), force)?
+                }
+            };
+            for name in skipped {
+                println!("Skipped {}", colors::data(&name));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -301,6 +318,56 @@ fn generate_entry(
             )))
         }
     }
+}
+
+fn import_entries(
+    storage: &mut Storage<File>,
+    reader: impl Read,
+    force: bool,
+) -> Result<Vec<String>> {
+    let mut decoder = string_array::decode(reader);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?;
+    let mut skipped = Vec::new();
+    let mut name = Vec::new();
+
+    loop {
+        if decoder
+            .next_with(|item| {
+                name.clear();
+                item.read_to_end(&mut name)?;
+                Ok(())
+            })?
+            .is_none()
+        {
+            break;
+        }
+
+        let entry = storage_name(
+            std::str::from_utf8(&name).map_err(|e| Error::new(ErrorKind::InvalidData, e))?,
+        );
+        let skip = !force && storage.exists(&entry)?;
+
+        let Some(()) = decoder.next_with(|content| {
+            if skip {
+                Ok(())
+            } else {
+                storage.insert(&entry, content, now)
+            }
+        })?
+        else {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "odd number of items to import",
+            ));
+        };
+
+        if skip {
+            skipped.push(display_name(&entry).to_owned());
+        }
+    }
+    Ok(skipped)
 }
 
 fn insert_entry(
@@ -883,6 +950,24 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn import_skips_existing_unless_forced() {
+        let path = temp_path("import");
+        let mut storage = make_storage(&path, b"old");
+
+        let skipped =
+            import_entries(&mut storage, &b"4:test:3:old:3:new:6:secret"[..], false).unwrap();
+        assert_eq!(skipped, vec!["test"]);
+        assert_eq!(read_entry(&mut storage, "test.txt"), b"old".to_vec());
+        assert_eq!(read_entry(&mut storage, "new.txt"), b"secret".to_vec());
+
+        let skipped = import_entries(&mut storage, &b"4:test:7:updated"[..], true).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(read_entry(&mut storage, "test.txt"), b"updated".to_vec());
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

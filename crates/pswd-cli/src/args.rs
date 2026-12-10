@@ -119,6 +119,15 @@ pub(crate) enum Commands {
         #[arg(long)]
         time: NonZeroU64,
     },
+
+    /// Import entries from a length-prefixed file or stdin.
+    Import {
+        /// File to read; stdin when omitted.
+        file: Option<String>,
+        /// Overwrite existing entries instead of skipping them.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[cfg(test)]
