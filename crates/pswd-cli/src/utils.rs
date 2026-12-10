@@ -9,7 +9,10 @@ use pswd_core::{Password, Storage};
 use crate::colors;
 
 fn lock_storage_with(path: &StoragePath, shared: bool) -> io::Result<File> {
-    let mut lock_path = path.as_ref().as_os_str().to_owned();
+    // Resolve symlinks so an alias and the real vault share one lock. A path
+    // that does not exist yet (first init) keeps its own location.
+    let target = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_owned());
+    let mut lock_path = target.as_os_str().to_owned();
     lock_path.push(".lock");
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -24,7 +27,7 @@ fn lock_storage_with(path: &StoragePath, shared: bool) -> io::Result<File> {
         Err(error) if shared => match OpenOptions::new().read(true).open(&lock_path) {
             Ok(file) => file,
             Err(lock_error) if lock_error.kind() == io::ErrorKind::NotFound => {
-                return File::open(path.as_ref());
+                return File::open(&target);
             }
             Err(_) => return Err(error),
         },
@@ -243,6 +246,28 @@ mod tests {
         contender.try_lock().unwrap();
         drop(contender);
         std::fs::remove_file(lock_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_for_symlink_lives_next_to_the_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("pswd-lock-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("real.pswd");
+        let alias = dir.join("alias.pswd");
+        std::fs::write(&target, b"x").unwrap();
+        symlink(&target, &alias).unwrap();
+
+        let storage_path: StoragePath = alias.to_string_lossy().parse().unwrap();
+        let lock = lock_storage(&storage_path).unwrap();
+        drop(lock);
+
+        assert!(dir.join("real.pswd.lock").exists());
+        assert!(!dir.join("alias.pswd.lock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
