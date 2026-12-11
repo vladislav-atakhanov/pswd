@@ -17,7 +17,7 @@ use crate::{
 /// Repacks `storage_path` into a fresh container without the append-only
 /// garbage and atomically replaces the old file via a `.new` tmp file.
 /// The master password stays the same.
-pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<Option<String>> {
+pub fn compact_with(storage_path: &StoragePath, master: &Password) -> Result<String> {
     compact_with_kdf(storage_path, master, None)
 }
 
@@ -25,7 +25,7 @@ fn compact_with_kdf(
     storage_path: &StoragePath,
     master: &Password,
     kdf_parameters: Option<pswd_core::KdfParameters>,
-) -> Result<Option<String>> {
+) -> Result<String> {
     let path = real_storage_path(storage_path.as_ref())?;
     let before = fs::metadata(&path)?.len();
     let file = OpenOptions::new().read(true).open(&path)?;
@@ -57,24 +57,22 @@ fn compact_with_kdf(
     // Make the rename itself durable, not just the file contents.
     sync_parent_directory(&path)?;
 
-    Ok(Some(format!(
+    Ok(format!(
         "Compacted {} ({} -> {} bytes)",
         colors::path(storage_path),
         before,
         after
-    )))
+    ))
 }
 
 pub fn compact(storage_path: &StoragePath) -> Result<()> {
     let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
     let _lock = lock_storage(storage_path)?;
-    if let Some(message) = compact_with(storage_path, &master)? {
-        println!("{message}");
-    }
+    println!("{}", compact_with(storage_path, &master)?);
     Ok(())
 }
 
-pub fn recover_with(storage_path: &StoragePath, master: &Password) -> Result<Option<String>> {
+pub fn recover_with(storage_path: &StoragePath, master: &Password) -> Result<String> {
     let mut storage = Storage::open(
         OpenOptions::new()
             .read(true)
@@ -83,19 +81,19 @@ pub fn recover_with(storage_path: &StoragePath, master: &Password) -> Result<Opt
         master,
     )?;
     if storage.recover()? {
-        Ok(Some(format!(
+        Ok(format!(
             "Restored previous snapshot in {}",
             colors::path(storage_path)
-        )))
+        ))
     } else {
-        Ok(Some(format!(
+        Ok(format!(
             "No recovery needed for {}",
             colors::path(storage_path)
-        )))
+        ))
     }
 }
 
-pub fn recover(storage_path: &StoragePath) -> Result<Option<String>> {
+pub fn recover(storage_path: &StoragePath) -> Result<String> {
     let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
     let _lock = lock_storage(storage_path)?;
     recover_with(storage_path, &master)
@@ -386,7 +384,7 @@ mod tests {
         insert_garbage(&path, MASTER);
         let message =
             recover_with(&path.to_string_lossy().parse().unwrap(), &master_password()).unwrap();
-        assert!(message.unwrap().contains("No recovery needed"));
+        assert!(message.contains("No recovery needed"));
         clean(&path);
     }
 

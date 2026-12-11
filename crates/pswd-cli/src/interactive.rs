@@ -91,7 +91,7 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<StorageOutco
         STORAGE_COMPACT => {
             let _lock = lock_storage(path)?;
             let message = compact::compact_with(path, master)?;
-            Ok(StorageOutcome::Continue(message))
+            Ok(StorageOutcome::Continue(Some(message)))
         }
         STORAGE_CHANGE_MASTER => loop {
             match init::init(path) {
@@ -106,7 +106,7 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<StorageOutco
         STORAGE_RECOVER => {
             let _lock = lock_storage(path)?;
             let message = compact::recover_with(path, master)?;
-            Ok(StorageOutcome::Lock(message))
+            Ok(StorageOutcome::Lock(Some(message)))
         }
         STORAGE_LOCK => Ok(StorageOutcome::Lock(Some("Storage locked".to_owned()))),
         STORAGE_QUIT => Ok(StorageOutcome::Quit),

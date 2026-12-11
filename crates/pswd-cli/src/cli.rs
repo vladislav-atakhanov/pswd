@@ -40,9 +40,7 @@ pub(crate) fn run() -> io::Result<()> {
         }
         Compact { storage } => compact::compact(&storage.unwrap_or(args.path)),
         Recover { storage } => {
-            if let Some(message) = compact::recover(&storage.unwrap_or(args.path))? {
-                println!("{message}");
-            }
+            println!("{}", compact::recover(&storage.unwrap_or(args.path))?);
             Ok(())
         }
         List { target } => {
