@@ -36,14 +36,20 @@ pub fn clear(duration: NonZeroU64) -> Result<()> {
     Ok(())
 }
 
+fn clear_if_unchanged(clipboard: &mut Clipboard, expected_hash: &str) {
+    if let Ok(text) = clipboard.get_text()
+        && sha256(&text) == expected_hash
+    {
+        let _ = clipboard.set_text("");
+    }
+}
+
 pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<String> {
-    if delay_secs > 0 {
-        let exe = std::env::current_exe()?;
-        let hash = sha256(text);
-        let mut command = Command::new(exe);
+    let mut command = if delay_secs > 0 {
+        let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("clear-clipboard")
-            .arg(format!("--time={}", delay_secs))
+            .arg(format!("--time={delay_secs}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -54,16 +60,35 @@ pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<String> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::other("clear-clipboard stdin is not piped"))?
-            .write_all(hash.as_bytes())?;
-    }
+        Some((command, sha256(text)))
+    } else {
+        None
+    };
 
     let mut clipboard = Clipboard::new().map_err(Error::other)?;
     clipboard.set_text(text).map_err(Error::other)?;
+    if let Some((command, hash)) = command.as_mut() {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                clear_if_unchanged(&mut clipboard, hash);
+                return Err(error);
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            clear_if_unchanged(&mut clipboard, hash);
+            return Err(Error::other("clear-clipboard stdin is not piped"));
+        };
+        let write_result = stdin.write_all(hash.as_bytes());
+        if let Err(error) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            clear_if_unchanged(&mut clipboard, hash);
+            return Err(error);
+        }
+    }
     if delay_secs > 0 {
         Ok(format!(
             "Copied {} to clipboard. Will clear in {} seconds.",
