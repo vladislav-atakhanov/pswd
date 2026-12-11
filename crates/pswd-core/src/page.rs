@@ -21,6 +21,8 @@ const LENGTH_LEN: usize = 2;
 const LENGTH_OFFSET: usize = 1 + 8 + 4 + NONCE_LEN;
 pub(crate) const MAX_PLAINTEXT: usize = PAGE_SIZE - HEADER_LEN - TAG_LEN;
 
+type HeaderFields = (PageKind, u64, u32, usize);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum PageKind {
@@ -123,27 +125,8 @@ impl PageStore {
         expected_kind: PageKind,
         expected_chunk_index: u32,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if offset < DATA_START {
-            return Err(invalid_page());
-        }
-        let header_end = offset
-            .checked_add(HEADER_LEN as u64)
-            .ok_or_else(invalid_page)?;
-        if header_end > backend.len()? {
-            return Err(invalid_page());
-        }
-
-        let mut header = [0u8; HEADER_LEN];
-        backend.seek(SeekFrom::Start(offset))?;
-        backend.read_exact(&mut header).map_err(|e| {
-            if e.kind() == ErrorKind::UnexpectedEof {
-                invalid_page()
-            } else {
-                e
-            }
-        })?;
-
-        let (kind, generation, chunk_index, plaintext_len) = parse_header(&header)?;
+        let (header, (kind, generation, chunk_index, plaintext_len)) =
+            self.read_header(backend, offset)?;
         if (kind, chunk_index) != (expected_kind, expected_chunk_index) {
             return Err(invalid_page());
         }
@@ -180,6 +163,22 @@ impl PageStore {
 
     /// Total stored length (header, ciphertext and tag) of the page at `offset`.
     pub fn stored_len<B: StorageBackend>(&self, backend: &mut B, offset: u64) -> Result<u64> {
+        let (_, (_, _, _, plaintext_len)) = self.read_header(backend, offset)?;
+        let total_len = (HEADER_LEN + plaintext_len + TAG_LEN) as u64;
+        let end = offset.checked_add(total_len).ok_or_else(invalid_page)?;
+        if end > backend.len()? {
+            return Err(invalid_page());
+        }
+        Ok(total_len)
+    }
+
+    /// Reads and parses the page header at `offset`, returning it raw alongside
+    /// its fields so callers that need the nonce do not read it again.
+    fn read_header<B: StorageBackend>(
+        &self,
+        backend: &mut B,
+        offset: u64,
+    ) -> Result<([u8; HEADER_LEN], HeaderFields)> {
         if offset < DATA_START {
             return Err(invalid_page());
         }
@@ -198,13 +197,8 @@ impl PageStore {
                 e
             }
         })?;
-        let (_, _, _, plaintext_len) = parse_header(&header)?;
-        let total_len = (HEADER_LEN + plaintext_len + TAG_LEN) as u64;
-        let end = offset.checked_add(total_len).ok_or_else(invalid_page)?;
-        if end > backend.len()? {
-            return Err(invalid_page());
-        }
-        Ok(total_len)
+        let fields = parse_header(&header)?;
+        Ok((header, fields))
     }
 
     #[cfg(test)]

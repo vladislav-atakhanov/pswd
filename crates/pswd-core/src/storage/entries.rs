@@ -216,6 +216,22 @@ impl<B: StorageBackend> Storage<B> {
         self.commit_root(root)
     }
 
+    /// Entries whose normalized name is `prefix_norm` or under it.
+    fn entries_under_prefix(
+        &mut self,
+        prefix: &str,
+        prefix_norm: &str,
+    ) -> Result<Vec<tree::TreeEntry>> {
+        let root = self.root();
+        let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        Ok(
+            tree::scan_prefix(&mut self.backend, &page_store, root, prefix)?
+                .into_iter()
+                .filter(|entry| is_under_prefix(entry.name.normalized(), prefix_norm))
+                .collect(),
+        )
+    }
+
     /// Removes `prefix` itself (if present) and every entry under `prefix/`.
     /// Returns the number of removed entries.
     pub fn remove_prefix(&mut self, prefix: &str) -> Result<usize> {
@@ -224,14 +240,7 @@ impl<B: StorageBackend> Storage<B> {
         }
         self.ensure_commit_healthy()?;
         let prefix_norm = prefix.to_lowercase();
-        let matches = {
-            let root = self.root();
-            let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-            tree::scan_prefix(&mut self.backend, &page_store, root, prefix)?
-                .into_iter()
-                .filter(|entry| is_under_prefix(entry.name.normalized(), &prefix_norm))
-                .collect::<Vec<_>>()
-        };
+        let matches = self.entries_under_prefix(prefix, &prefix_norm)?;
         if matches.is_empty() {
             return Ok(0);
         }
@@ -267,14 +276,7 @@ impl<B: StorageBackend> Storage<B> {
             ));
         }
         self.ensure_commit_healthy()?;
-        let matches = {
-            let root = self.root();
-            let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
-            tree::scan_prefix(&mut self.backend, &page_store, root, old)?
-                .into_iter()
-                .filter(|entry| is_under_prefix(entry.name.normalized(), &old_norm))
-                .collect::<Vec<_>>()
-        };
+        let matches = self.entries_under_prefix(old, &old_norm)?;
         if matches.is_empty() {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
