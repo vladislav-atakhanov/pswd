@@ -561,49 +561,36 @@ mod tests {
     }
 
     #[test]
-    fn cache_invalidates_when_vault_length_changes() {
-        let dir = temp_dir("cache-len");
-        let vault = dir.join("vault.pswd");
-        fs::write(&vault, b"one").unwrap();
-        let names = vec![("alpha".to_owned(), 7)];
-        cache::store(&vault, &names, Some(&dir)).unwrap();
-        assert_eq!(cache::load(&vault, Some(&dir)).unwrap(), names);
+    fn cache_invalidates_when_vault_changes_or_is_disabled() {
+        for (tag, enabled) in [
+            ("cache-len", true),
+            ("cache-mtime", true),
+            ("cache-none", false),
+        ] {
+            let dir = temp_dir(tag);
+            let vault = dir.join("vault.pswd");
+            fs::write(&vault, b"one").unwrap();
+            let names = vec![("alpha".to_owned(), 7)];
+            let runtime_dir = enabled.then_some(dir.as_path());
 
-        fs::write(&vault, b"much longer content").unwrap();
-        assert!(cache::load(&vault, Some(&dir)).is_none());
+            cache::store(&vault, &names, runtime_dir).unwrap();
+            if enabled {
+                assert_eq!(cache::load(&vault, runtime_dir).unwrap(), names);
+            }
 
-        let _ = fs::remove_dir_all(&dir);
-    }
+            match tag {
+                "cache-len" => fs::write(&vault, b"much longer content").unwrap(),
+                "cache-mtime" => {
+                    let file = fs::OpenOptions::new().write(true).open(&vault).unwrap();
+                    file.set_modified(UNIX_EPOCH + Duration::from_secs(12345))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            assert!(cache::load(&vault, runtime_dir).is_none(), "case {tag}");
 
-    #[test]
-    fn cache_invalidates_when_vault_mtime_changes() {
-        let dir = temp_dir("cache-mtime");
-        let vault = dir.join("vault.pswd");
-        fs::write(&vault, b"same length").unwrap();
-        let names = vec![("alpha".to_owned(), 7)];
-        cache::store(&vault, &names, Some(&dir)).unwrap();
-        assert_eq!(cache::load(&vault, Some(&dir)).unwrap(), names);
-
-        let file = fs::OpenOptions::new().write(true).open(&vault).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(12345))
-            .unwrap();
-        drop(file);
-        assert!(cache::load(&vault, Some(&dir)).is_none());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cache_disabled_without_runtime_dir() {
-        let dir = temp_dir("cache-none");
-        let vault = dir.join("vault.pswd");
-        fs::write(&vault, b"vault").unwrap();
-        let names = vec![("alpha".to_owned(), 7)];
-
-        cache::store(&vault, &names, None).unwrap();
-        assert!(cache::load(&vault, None).is_none());
-
-        let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

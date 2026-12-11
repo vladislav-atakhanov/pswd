@@ -415,11 +415,16 @@ mod tests {
     }
 
     #[test]
-    fn overwriting_grows_the_file_but_not_live_bytes() {
+    fn first_insert_has_no_garbage_then_overwrite_grows_file_but_not_live_bytes() {
         let mut storage = new_vault();
         storage
             .insert("alpha", &mut b"v0".as_slice(), Duration::ZERO)
             .unwrap();
+        // The first insert appends only live data, so file length is all live bytes.
+        assert_eq!(
+            storage.live_bytes().unwrap(),
+            into_bytes_ref(&storage).len() as u64
+        );
         let live = storage.live_bytes().unwrap();
         let size = into_bytes_ref(&storage).len();
 
@@ -431,22 +436,6 @@ mod tests {
 
         assert!(into_bytes_ref(&storage).len() > size);
         assert_eq!(storage.live_bytes().unwrap(), live);
-    }
-
-    #[test]
-    fn first_insert_has_no_garbage_then_overwrite_adds_garbage() {
-        let mut storage = new_vault();
-        storage
-            .insert("alpha", &mut b"v0".as_slice(), Duration::ZERO)
-            .unwrap();
-        assert_eq!(
-            storage.live_bytes().unwrap(),
-            into_bytes_ref(&storage).len() as u64
-        );
-
-        storage
-            .insert("alpha", &mut b"v1".as_slice(), Duration::ZERO)
-            .unwrap();
         assert!(into_bytes_ref(&storage).len() as u64 > storage.live_bytes().unwrap());
     }
 

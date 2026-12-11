@@ -180,19 +180,17 @@ mod tests {
     }
 
     #[test]
-    fn compact_shrinks_after_mutations() {
+    fn compact_shrinks_and_replaces_file_and_can_run_again() {
+        // Regression: compact must release the source handle before rename (Windows can't
+        // replace an open file) and must leave a reopenable vault at the original path.
         let path = temp_path("grow.pswd");
         clean(&path);
         let master = master_password();
+        let storage_path = path.to_string_lossy().parse().unwrap();
 
         insert_garbage(&path, MASTER);
         let before = fs::metadata(&path).unwrap().len();
-        compact_with_kdf(
-            &path.to_string_lossy().parse().unwrap(),
-            &master,
-            Some(TEST_KDF),
-        )
-        .unwrap();
+        compact_with_kdf(&storage_path, &master, Some(TEST_KDF)).unwrap();
         let after = fs::metadata(&path).unwrap().len();
 
         assert!(
@@ -200,32 +198,11 @@ mod tests {
             "compacted file should be smaller: {after} < {before}"
         );
         assert!(!tmp_path(&path).exists());
-        clean(&path);
-    }
 
-    #[test]
-    fn compact_replaces_file_and_can_run_again() {
-        // Regression: compact must release the source handle before rename (Windows can't
-        // replace an open file) and must leave a reopenable vault at the original path.
-        let path = temp_path("twice.pswd");
-        clean(&path);
-        let master = master_password();
-
-        insert_garbage(&path, MASTER);
-        compact_with_kdf(
-            &path.to_string_lossy().parse().unwrap(),
-            &master,
-            Some(TEST_KDF),
-        )
-        .unwrap();
-        compact_with_kdf(
-            &path.to_string_lossy().parse().unwrap(),
-            &master,
-            Some(TEST_KDF),
-        )
-        .unwrap();
-
+        // A second compact succeeds on the already-compacted file.
+        compact_with_kdf(&storage_path, &master, Some(TEST_KDF)).unwrap();
         assert!(!tmp_path(&path).exists());
+
         let mut storage = Storage::open(fs::File::open(&path).unwrap(), &master).unwrap();
         let names: Vec<_> = storage
             .search("")
@@ -234,6 +211,7 @@ mod tests {
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["alpha"]);
+        drop(storage);
         clean(&path);
     }
 

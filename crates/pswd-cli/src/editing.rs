@@ -156,29 +156,25 @@ mod tests {
     #[test]
     fn resolve_editor_prefers_visual_then_editor_then_default() {
         let some = |s: &str| Some(std::ffi::OsString::from(s));
+        let default = Some("notepad.exe");
 
-        // VISUAL beats EDITOR.
-        assert_eq!(
-            resolve_editor(some("visual"), some("editor"), None),
-            Some("visual".to_string())
-        );
-        // Whitespace-only VISUAL falls through to EDITOR.
-        assert_eq!(
-            resolve_editor(some("  \t "), some("editor"), None),
-            Some("editor".to_string())
-        );
-        // Empty EDITOR falls through to the default.
-        assert_eq!(
-            resolve_editor(None, some(""), Some("notepad.exe")),
-            Some("notepad.exe".to_string())
-        );
-        // Both empty and no default: no editor.
-        assert_eq!(resolve_editor(some(""), some("  "), None), None);
-        // Both empty with a default: the default.
-        assert_eq!(
-            resolve_editor(some("  "), some(""), Some("notepad.exe")),
-            Some("notepad.exe".to_string())
-        );
+        for (visual, editor, default_editor, expected) in [
+            // VISUAL beats EDITOR.
+            (some("visual"), some("editor"), None, Some("visual")),
+            // Whitespace-only VISUAL falls through to EDITOR.
+            (some("  \t "), some("editor"), None, Some("editor")),
+            // Empty EDITOR falls through to the default.
+            (None, some(""), default, Some("notepad.exe")),
+            // Both empty and no default: no editor.
+            (some(""), some("  "), None, None),
+            // Both empty with a default: the default.
+            (some("  "), some(""), default, Some("notepad.exe")),
+        ] {
+            assert_eq!(
+                resolve_editor(visual, editor, default_editor),
+                expected.map(str::to_owned)
+            );
+        }
     }
 
     #[test]

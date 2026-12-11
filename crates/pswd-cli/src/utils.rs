@@ -318,29 +318,17 @@ mod tests {
     }
 
     #[test]
-    fn tilde_is_expanded() {
+    fn storage_path_parses_tilde_and_relative_forms() {
         let home = dirs::home_dir().unwrap();
-        let path: StoragePath = "~/vault.pswd".parse().unwrap();
-        assert_eq!(path.as_ref(), home.join("vault.pswd"));
-    }
-
-    #[test]
-    fn plain_tilde_is_home() {
-        let home = dirs::home_dir().unwrap();
-        let path: StoragePath = "~".parse().unwrap();
-        assert_eq!(path.as_ref(), home);
-    }
-
-    #[test]
-    fn relative_path_is_unchanged() {
-        let path: StoragePath = "vault.pswd".parse().unwrap();
-        assert_eq!(path.as_ref(), Path::new("vault.pswd"));
-    }
-
-    #[test]
-    fn tilde_like_name_is_unchanged() {
-        let path: StoragePath = "~user/vault.pswd".parse().unwrap();
-        assert_eq!(path.as_ref(), Path::new("~user/vault.pswd"));
+        for (input, expected) in [
+            ("~/vault.pswd", home.join("vault.pswd")),
+            ("~", home),
+            ("vault.pswd", PathBuf::from("vault.pswd")),
+            ("~user/vault.pswd", PathBuf::from("~user/vault.pswd")),
+        ] {
+            let path: StoragePath = input.parse().unwrap();
+            assert_eq!(path.as_ref(), expected, "input {input:?}");
+        }
     }
 
     #[test]

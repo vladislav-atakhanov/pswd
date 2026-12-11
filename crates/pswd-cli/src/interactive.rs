@@ -398,23 +398,20 @@ mod tests {
     }
 
     #[test]
-    fn actions_for_existing_offers_copy_first_and_destructive_actions() {
-        let actions = actions_for(true);
-        assert_eq!(actions.first().map(String::as_str), Some("Copy first line"));
-        for expected in ["Show password", "Rename", "Remove", "Cancel"] {
-            assert!(actions.iter().any(|a| a == expected), "missing {expected}");
-        }
-    }
-
-    #[test]
-    fn actions_for_new_offers_create_insert_generate_only() {
-        let actions = actions_for(false);
+    fn actions_for_lists_existing_and_new_entry_actions() {
+        let existing = actions_for(true);
         assert_eq!(
-            actions.first().map(String::as_str),
-            Some("Generate and copy")
+            existing.first().map(String::as_str),
+            Some("Copy first line")
         );
+        for expected in ["Show password", "Rename", "Remove", "Cancel"] {
+            assert!(existing.iter().any(|a| a == expected), "missing {expected}");
+        }
+
+        let new = actions_for(false);
+        assert_eq!(new.first().map(String::as_str), Some("Generate and copy"));
         for expected in ["Create in $EDITOR", "Insert password"] {
-            assert!(actions.iter().any(|a| a == expected), "missing {expected}");
+            assert!(new.iter().any(|a| a == expected), "missing {expected}");
         }
         for unexpected in [
             "Copy first line",
@@ -423,7 +420,7 @@ mod tests {
             "Generate new password",
         ] {
             assert!(
-                !actions.iter().any(|a| a == unexpected),
+                !new.iter().any(|a| a == unexpected),
                 "unexpected {unexpected}"
             );
         }

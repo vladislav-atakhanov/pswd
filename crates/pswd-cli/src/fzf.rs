@@ -163,68 +163,32 @@ mod tests {
     use super::{Pick, parse_pick};
 
     #[test]
-    fn parse_pick_exit0_query_and_selection_selects() {
-        assert_eq!(
-            parse_pick("query\n\nselected\n", Some(0)),
-            Pick::Selected("selected".to_owned())
-        );
-    }
-
-    #[test]
-    fn parse_pick_exit0_empty_selection_with_query_is_new() {
-        assert_eq!(
-            parse_pick("newname\n\n\n", Some(0)),
-            Pick::New("newname".to_owned())
-        );
-    }
-
-    #[test]
-    fn parse_pick_exit1_with_query_is_new() {
-        assert_eq!(
-            parse_pick("newname\n\n", Some(1)),
-            Pick::New("newname".to_owned())
-        );
-    }
-
-    #[test]
-    fn parse_pick_exit1_empty_query_is_cancelled() {
-        assert_eq!(parse_pick("\n\n", Some(1)), Pick::Cancelled);
-    }
-
-    #[test]
-    fn parse_pick_exit130_with_query_is_cancelled() {
-        assert_eq!(parse_pick("newname\n\n", Some(130)), Pick::Cancelled);
-    }
-
-    #[test]
-    fn parse_pick_exit0_both_empty_is_cancelled() {
-        assert_eq!(parse_pick("\n\n\n", Some(0)), Pick::Cancelled);
-    }
-
-    #[test]
-    fn parse_pick_ctrl_x_accepts_query_over_selection() {
-        // "mai" fuzzy-matches "mail", but Ctrl-X means: create "mai".
-        assert_eq!(
-            parse_pick("mai\nctrl-x\nmail\n", Some(0)),
-            Pick::New("mai".to_owned())
-        );
-    }
-
-    #[test]
-    fn parse_pick_ctrl_x_empty_query_is_cancelled() {
-        assert_eq!(parse_pick("\nctrl-x\nmail\n", Some(0)), Pick::Cancelled);
-    }
-
-    #[test]
-    fn parse_pick_esc_locks() {
-        assert_eq!(parse_pick("query\nesc\nselected\n", Some(0)), Pick::Lock);
-    }
-
-    #[test]
-    fn parse_pick_ctrl_o_opens_storage_actions() {
-        assert_eq!(
-            parse_pick("\nctrl-o\nmail\n", Some(0)),
-            Pick::StorageActions
-        );
+    fn parse_pick_maps_fzf_output_to_pick() {
+        for (stdout, code, expected) in [
+            // Enter with a highlighted selection selects it.
+            (
+                "query\n\nselected\n",
+                Some(0),
+                Pick::Selected("selected".to_owned()),
+            ),
+            // Enter with only a query creates it.
+            ("newname\n\n\n", Some(0), Pick::New("newname".to_owned())),
+            // Exit 1 (no match) keeps a typed query.
+            ("newname\n\n", Some(1), Pick::New("newname".to_owned())),
+            ("\n\n", Some(1), Pick::Cancelled),
+            ("newname\n\n", Some(130), Pick::Cancelled),
+            ("\n\n\n", Some(0), Pick::Cancelled),
+            // "mai" fuzzy-matches "mail", but Ctrl-X means: create "mai".
+            ("mai\nctrl-x\nmail\n", Some(0), Pick::New("mai".to_owned())),
+            ("\nctrl-x\nmail\n", Some(0), Pick::Cancelled),
+            ("query\nesc\nselected\n", Some(0), Pick::Lock),
+            ("\nctrl-o\nmail\n", Some(0), Pick::StorageActions),
+        ] {
+            assert_eq!(
+                parse_pick(stdout, code),
+                expected,
+                "stdout {stdout:?} code {code:?}"
+            );
+        }
     }
 }
