@@ -5,6 +5,7 @@ mod colors;
 mod compact;
 mod editing;
 mod entry;
+mod fs;
 mod fzf;
 mod generate;
 mod init;

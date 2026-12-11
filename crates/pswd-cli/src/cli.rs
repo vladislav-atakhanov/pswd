@@ -7,6 +7,7 @@ use crate::{
     clipboard, colors, compact,
     editing::edit_entry,
     entry::{generate_entry, import_entries, insert_entry, remove_entry, rename_entry, show_entry},
+    fs::{self, FsOutcome},
     init,
     interactive::interactive,
     ui::{missing_entry, storage_info},
@@ -132,6 +133,12 @@ pub(crate) fn run() -> io::Result<()> {
             let master = storage_password(&args.path)?;
             storage_info(&args.path, &master)
         }
+        Fs { command } => match fs::run(command, &args.path, args.timeout)? {
+            FsOutcome::Done => Ok(()),
+            // Plugin protocol: exit code 2 asks the caller to retry with
+            // --password-stdin (or to populate the name cache first).
+            FsOutcome::NeedPassword => std::process::exit(2),
+        },
         ClearClipboard { time } => clipboard::clear(time),
         Import { file, force } => {
             let master = storage_password(&args.path)?;

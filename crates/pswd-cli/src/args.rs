@@ -128,6 +128,65 @@ pub(crate) enum Commands {
         #[arg(long)]
         force: bool,
     },
+
+    /// Browse and edit the vault through a filesystem-like interface.
+    ///
+    /// Entries are addressed by their stored name; `/` is a folder separator.
+    Fs {
+        #[command(subcommand)]
+        command: FsCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum FsCommands {
+    List {
+        prefix: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Get {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Put {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Rm {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Rmdir {
+        prefix: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Mv {
+        old: String,
+        new: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Mvdir {
+        old: String,
+        new: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Mkdir {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Clip {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
 }
 
 #[cfg(test)]
