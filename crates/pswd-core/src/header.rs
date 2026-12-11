@@ -17,11 +17,10 @@ const ENCRYPTED_VAULT_KEY_LEN: usize = VAULT_KEY_LEN + VAULT_KEY_TAG_LEN;
 const RESERVED_LEN: usize = 19;
 const KDF_LEN: usize = 12;
 // Bounds for untrusted KDF parameters read from a file. Defaults are
-// 64 MiB / 3 / 1, so these leave generous headroom while preventing an
-// attacker-controlled header from requesting an enormous allocation.
-const MEMORY_COST_MAX: u32 = 1024 * 1024; // 1 GiB, in KiB
-const TIME_COST_MAX: u32 = 10;
-const PARALLELISM_MAX: u32 = 16;
+// 64 MiB / 3 / 1; cap malicious headers at 256 MiB / 5 / 4.
+const MEMORY_COST_MAX: u32 = 256 * 1024; // 256 MiB, in KiB
+const TIME_COST_MAX: u32 = 5;
+const PARALLELISM_MAX: u32 = 4;
 const VAULT_KEY_AAD_LEN: usize =
     PSWD_MAGIC.len() + 1 + RESERVED_LEN + SALT_LEN + KDF_LEN + NONCE_LEN;
 
@@ -341,6 +340,40 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn kdf_limits_accept_the_maximum_and_reject_values_above_it() {
+        KdfParameters {
+            memory_cost: MEMORY_COST_MAX,
+            time_cost: TIME_COST_MAX,
+            parallelism: PARALLELISM_MAX,
+        }
+        .validate()
+        .unwrap();
+
+        for parameters in [
+            KdfParameters {
+                memory_cost: MEMORY_COST_MAX + 1,
+                time_cost: 1,
+                parallelism: 1,
+            },
+            KdfParameters {
+                memory_cost: 8,
+                time_cost: TIME_COST_MAX + 1,
+                parallelism: 1,
+            },
+            KdfParameters {
+                memory_cost: 8,
+                time_cost: 1,
+                parallelism: PARALLELISM_MAX + 1,
+            },
+        ] {
+            assert_eq!(
+                parameters.validate().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
         }
     }
 
