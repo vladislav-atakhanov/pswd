@@ -224,6 +224,148 @@ impl<B: StorageBackend> Storage<B> {
         self.backend.sync()?;
         self.commit_root(root)
     }
+
+    /// Removes `prefix` itself (if present) and every entry under `prefix/`.
+    /// Returns the number of removed entries.
+    pub fn remove_prefix(&mut self, prefix: &str) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "prefix is empty"));
+        }
+        self.ensure_commit_healthy()?;
+        let prefix_norm = prefix.to_lowercase();
+        let matches = {
+            let root = self.root();
+            let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+            tree::scan_prefix(&mut self.backend, &page_store, root, prefix)?
+                .into_iter()
+                .filter(|entry| is_in_prefix(entry.name.normalized(), &prefix_norm))
+                .collect::<Vec<_>>()
+        };
+        if matches.is_empty() {
+            return Ok(0);
+        }
+        let generation = self
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let mut root = self.root();
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        for entry in &matches {
+            root = tree::remove_at(
+                &mut self.backend,
+                &mut page_store,
+                root,
+                generation,
+                entry.name.as_str(),
+            )?;
+        }
+        self.backend.sync()?;
+        self.commit_root(root)?;
+        Ok(matches.len())
+    }
+
+    /// Renames `prefix` and every entry under `prefix/` to `new` / `new/...`,
+    /// preserving content and modified_at. Returns the number of moved entries.
+    pub fn rename_prefix(&mut self, old: &str, new: &str) -> Result<usize> {
+        if old.is_empty() || new.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "prefix is empty"));
+        }
+        let old_norm = old.to_lowercase();
+        let new_norm = new.to_lowercase();
+        if new_norm.starts_with(&format!("{old_norm}/")) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "cannot move a directory into itself",
+            ));
+        }
+        self.ensure_commit_healthy()?;
+        let matches = {
+            let root = self.root();
+            let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+            tree::scan_prefix(&mut self.backend, &page_store, root, old)?
+                .into_iter()
+                .filter(|entry| is_in_prefix(entry.name.normalized(), &old_norm))
+                .collect::<Vec<_>>()
+        };
+        if matches.is_empty() {
+            return Err(Error::new(ErrorKind::NotFound, "Not found"));
+        }
+        if old == new {
+            return Ok(0);
+        }
+        let targets = matches
+            .iter()
+            .map(|entry| {
+                (
+                    format!(
+                        "{new}{}",
+                        suffix_after_prefix(entry.name.as_str(), &old_norm)
+                    ),
+                    entry,
+                )
+            })
+            .collect::<Vec<_>>();
+        // Check every target before writing so the batch is all-or-nothing.
+        for (target, _) in &targets {
+            let target_norm = target.to_lowercase();
+            let is_moved_entry = matches
+                .iter()
+                .any(|entry| entry.name.normalized() == target_norm);
+            if !is_moved_entry && self.entry(target)?.is_some() {
+                return Err(Error::new(ErrorKind::AlreadyExists, "Already exists"));
+            }
+        }
+        let generation = self
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let mut root = self.root();
+        let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
+        for (target, entry) in targets {
+            if old_norm != new_norm {
+                root = tree::remove_at(
+                    &mut self.backend,
+                    &mut page_store,
+                    root,
+                    generation,
+                    entry.name.as_str(),
+                )?;
+            }
+            root = tree::upsert_at(
+                &mut self.backend,
+                &mut page_store,
+                root,
+                generation,
+                tree::TreeEntry {
+                    name: PassName::new(target),
+                    ..entry.clone()
+                },
+            )?;
+        }
+        self.backend.sync()?;
+        self.commit_root(root)?;
+        Ok(matches.len())
+    }
+}
+
+fn is_in_prefix(name: &str, prefix_norm: &str) -> bool {
+    name == prefix_norm
+        || (name.starts_with(prefix_norm) && name[prefix_norm.len()..].starts_with('/'))
+}
+
+/// Returns `name` with the (case-insensitive) `prefix` removed.
+fn suffix_after_prefix(name: &str, prefix: &str) -> String {
+    let mut lowered = String::new();
+    for (index, character) in name.char_indices() {
+        lowered.extend(character.to_lowercase());
+        if lowered == prefix {
+            return name[index + character.len_utf8()..].to_owned();
+        }
+        if lowered.len() >= prefix.len() && !prefix.starts_with(&lowered) {
+            break;
+        }
+    }
+    name.to_lowercase()[prefix.len()..].to_owned()
 }
 
 #[cfg(test)]
@@ -417,5 +559,140 @@ mod tests {
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         assert_eq!(names, ["beta"]);
+    }
+
+    #[test]
+    fn remove_prefix_removes_only_the_exact_segment() {
+        let mut storage = new_vault();
+        for (name, value) in [
+            ("mail", "m"),
+            ("mail/gmail", "g"),
+            ("mailer", "er"),
+            ("mailx.txt", "x"),
+        ] {
+            storage
+                .insert(name, &mut value.as_bytes(), Duration::ZERO)
+                .unwrap();
+        }
+        let generation_before = storage.generation();
+        assert_eq!(storage.remove_prefix("mail").unwrap(), 2);
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert!(!storage.exists("mail").unwrap());
+        assert!(!storage.exists("mail/gmail").unwrap());
+        assert!(storage.exists("mailer").unwrap());
+        assert!(storage.exists("mailx.txt").unwrap());
+
+        let mut storage = reopen(storage);
+        assert!(!storage.exists("mail").unwrap());
+        assert!(!storage.exists("mail/gmail").unwrap());
+        assert!(storage.exists("mailer").unwrap());
+        assert_eq!(read_to_string(storage.read("mailer").unwrap()), "er");
+    }
+
+    #[test]
+    fn remove_prefix_absent_is_a_noop() {
+        let mut storage = new_vault();
+        storage
+            .insert("alpha", &mut b"a".as_slice(), Duration::ZERO)
+            .unwrap();
+        let generation_before = storage.generation();
+        let bytes_before = into_bytes_ref(&storage);
+        assert_eq!(storage.remove_prefix("mail").unwrap(), 0);
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+    }
+
+    #[test]
+    fn rename_prefix_moves_entries_and_preserves_metadata() {
+        let mut storage = new_vault();
+        storage
+            .insert("mail", &mut b"m".as_slice(), Duration::from_secs(60))
+            .unwrap();
+        storage
+            .insert("mail/gmail", &mut b"g".as_slice(), Duration::from_secs(120))
+            .unwrap();
+        storage
+            .insert("other", &mut b"o".as_slice(), Duration::ZERO)
+            .unwrap();
+        let generation_before = storage.generation();
+        assert_eq!(storage.rename_prefix("mail", "work").unwrap(), 2);
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert!(!storage.exists("mail").unwrap());
+        assert!(!storage.exists("mail/gmail").unwrap());
+        assert_eq!(read_to_string(storage.read("work").unwrap()), "m");
+        assert_eq!(read_to_string(storage.read("work/gmail").unwrap()), "g");
+        assert_eq!(
+            storage.modified_at("work").unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            storage.modified_at("work/gmail").unwrap(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(read_to_string(storage.read("other").unwrap()), "o");
+    }
+
+    #[test]
+    fn rename_prefix_rejects_an_existing_target_without_writing() {
+        let mut storage = new_vault();
+        storage
+            .insert("mail", &mut b"m".as_slice(), Duration::ZERO)
+            .unwrap();
+        storage
+            .insert("mail/gmail", &mut b"g".as_slice(), Duration::ZERO)
+            .unwrap();
+        storage
+            .insert("work", &mut b"w".as_slice(), Duration::ZERO)
+            .unwrap();
+        let generation_before = storage.generation();
+        let bytes_before = into_bytes_ref(&storage);
+        let err = storage.rename_prefix("mail", "work").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+        assert_eq!(read_to_string(storage.read("mail").unwrap()), "m");
+        assert_eq!(read_to_string(storage.read("mail/gmail").unwrap()), "g");
+    }
+
+    #[test]
+    fn rename_prefix_rejects_moving_under_itself() {
+        let mut storage = new_vault();
+        storage
+            .insert("a", &mut b"a".as_slice(), Duration::ZERO)
+            .unwrap();
+        storage
+            .insert("a/x", &mut b"x".as_slice(), Duration::ZERO)
+            .unwrap();
+        let generation_before = storage.generation();
+        let bytes_before = into_bytes_ref(&storage);
+        let err = storage.rename_prefix("a", "a/b").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(storage.generation(), generation_before);
+        assert_eq!(into_bytes_ref(&storage), bytes_before);
+    }
+
+    #[test]
+    fn rename_prefix_supports_case_only_renames() {
+        let mut storage = new_vault();
+        storage
+            .insert("mail", &mut b"m".as_slice(), Duration::ZERO)
+            .unwrap();
+        storage
+            .insert("mail/gmail", &mut b"g".as_slice(), Duration::ZERO)
+            .unwrap();
+        let generation_before = storage.generation();
+        assert_eq!(storage.rename_prefix("mail", "Mail").unwrap(), 2);
+        assert_eq!(storage.generation(), generation_before + 1);
+        assert_eq!(read_to_string(storage.read("mail").unwrap()), "m");
+        assert_eq!(read_to_string(storage.read("MAIL/GMAIL").unwrap()), "g");
+    }
+
+    #[test]
+    fn rename_prefix_missing_old_is_not_found() {
+        let mut storage = new_vault();
+        let generation_before = storage.generation();
+        let err = storage.rename_prefix("mail", "work").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(storage.generation(), generation_before);
     }
 }
