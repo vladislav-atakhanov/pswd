@@ -7,7 +7,7 @@ use crate::{
     backend::StorageBackend,
     data::{self, DataReader},
     page::PageStore,
-    pass_name::PassName,
+    pass_name::{PassName, is_under_prefix, strip_prefix_ci},
     tree,
 };
 
@@ -105,10 +105,7 @@ impl<B: StorageBackend> Storage<B> {
             }
         }
 
-        let generation = self
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let root = self.root();
         self.backend.sync()?;
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
@@ -176,10 +173,7 @@ impl<B: StorageBackend> Storage<B> {
         if self.entry(name)?.is_none() {
             return Err(Error::new(ErrorKind::NotFound, "Not found"));
         }
-        let generation = self
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let root = self.root();
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         let new_root = tree::remove_at(&mut self.backend, &mut page_store, root, generation, name)?;
@@ -202,10 +196,7 @@ impl<B: StorageBackend> Storage<B> {
         if entry.name.as_str() == new {
             return Ok(());
         }
-        let generation = self
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         let mut root = self.root();
         if entry.name.normalized() != new_name.normalized() {
@@ -238,16 +229,13 @@ impl<B: StorageBackend> Storage<B> {
             let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
             tree::scan_prefix(&mut self.backend, &page_store, root, prefix)?
                 .into_iter()
-                .filter(|entry| is_in_prefix(entry.name.normalized(), &prefix_norm))
+                .filter(|entry| is_under_prefix(entry.name.normalized(), &prefix_norm))
                 .collect::<Vec<_>>()
         };
         if matches.is_empty() {
             return Ok(0);
         }
-        let generation = self
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let mut root = self.root();
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         for entry in &matches {
@@ -284,7 +272,7 @@ impl<B: StorageBackend> Storage<B> {
             let page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
             tree::scan_prefix(&mut self.backend, &page_store, root, old)?
                 .into_iter()
-                .filter(|entry| is_in_prefix(entry.name.normalized(), &old_norm))
+                .filter(|entry| is_under_prefix(entry.name.normalized(), &old_norm))
                 .collect::<Vec<_>>()
         };
         if matches.is_empty() {
@@ -297,10 +285,7 @@ impl<B: StorageBackend> Storage<B> {
             .iter()
             .map(|entry| {
                 (
-                    format!(
-                        "{new}{}",
-                        suffix_after_prefix(entry.name.as_str(), &old_norm)
-                    ),
+                    format!("{new}{}", strip_prefix_ci(entry.name.as_str(), &old_norm)),
                     entry,
                 )
             })
@@ -315,10 +300,7 @@ impl<B: StorageBackend> Storage<B> {
                 return Err(Error::new(ErrorKind::AlreadyExists, "Already exists"));
             }
         }
-        let generation = self
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let mut root = self.root();
         let mut page_store = PageStore::new(&mut self.backend, &self.header.vault_key)?;
         for (target, entry) in targets {
@@ -346,26 +328,6 @@ impl<B: StorageBackend> Storage<B> {
         self.commit_root(root)?;
         Ok(matches.len())
     }
-}
-
-fn is_in_prefix(name: &str, prefix_norm: &str) -> bool {
-    name == prefix_norm
-        || (name.starts_with(prefix_norm) && name[prefix_norm.len()..].starts_with('/'))
-}
-
-/// Returns `name` with the (case-insensitive) `prefix` removed.
-fn suffix_after_prefix(name: &str, prefix: &str) -> String {
-    let mut lowered = String::new();
-    for (index, character) in name.char_indices() {
-        lowered.extend(character.to_lowercase());
-        if lowered == prefix {
-            return name[index + character.len_utf8()..].to_owned();
-        }
-        if lowered.len() >= prefix.len() && !prefix.starts_with(&lowered) {
-            break;
-        }
-    }
-    name.to_lowercase()[prefix.len()..].to_owned()
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@ use std::io::{Error, ErrorKind, Result, SeekFrom};
 #[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
+use crate::page::DATA_START;
 use crate::{
     backend::StorageBackend,
     commit::{CommitRecord, CommitSlot},
@@ -10,8 +12,6 @@ use crate::{
     page::PageStore,
     tree,
 };
-#[cfg(test)]
-use crate::page::DATA_START;
 
 mod entries;
 
@@ -121,11 +121,7 @@ impl<B: StorageBackend> Storage<B> {
 
     pub fn commit_root(&mut self, new_root: u64) -> Result<()> {
         self.ensure_commit_healthy()?;
-        let generation = self
-            .active_commit
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let slot = self.active_slot.other();
         let record =
             CommitRecord::new(new_root, generation, self.header.vault_key.as_slice(), slot)?;
@@ -140,6 +136,12 @@ impl<B: StorageBackend> Storage<B> {
             ));
         }
         Ok(())
+    }
+
+    fn next_generation(&self) -> Result<u64> {
+        self.generation()
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))
     }
 
     fn persist_commit(&mut self, record: CommitRecord, slot: CommitSlot) -> Result<()> {
@@ -206,11 +208,7 @@ impl<B: StorageBackend> Storage<B> {
             Err(error) => return Err(error),
         }
 
-        let generation = self
-            .active_commit
-            .generation()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+        let generation = self.next_generation()?;
         let record = CommitRecord::new(
             fallback.root(),
             generation,
@@ -286,10 +284,7 @@ pub fn copy_all<B1: StorageBackend, B2: StorageBackend>(
     }
     dst.backend.sync()?;
 
-    let generation = dst
-        .generation()
-        .checked_add(1)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "generation overflow"))?;
+    let generation = dst.next_generation()?;
     let mut page_store = PageStore::new(&mut dst.backend, &dst.header.vault_key)?;
     let root = tree::build_tree(&mut dst.backend, &mut page_store, generation, tree_entries)?;
     dst.backend.sync()?;

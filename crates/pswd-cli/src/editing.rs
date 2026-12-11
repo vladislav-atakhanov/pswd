@@ -3,12 +3,11 @@ use std::{
     io::{self, BufRead, Error, ErrorKind, IsTerminal, Read, Result, Write},
     path::PathBuf,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pswd_core::{Password, Storage};
 
-use crate::utils::{create_private_new, display_name};
+use crate::utils::{create_private_new, display_name, now};
 
 /// Removes the temporary editor file when it goes out of scope, so no
 /// plaintext lingers in /tmp after the edit finishes (or fails).
@@ -107,9 +106,7 @@ pub(crate) fn edit_entry(storage: &mut Storage<File>, name: &str) -> Result<Opti
         return Ok(Some(format!("{} unchanged", display_name(name)))); // no changes: keep storage untouched
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
+    let now = now()?;
     storage.insert(name, &mut new_content.as_slice(), now)?;
     if existed {
         Ok(Some(format!("{} updated", display_name(name))))

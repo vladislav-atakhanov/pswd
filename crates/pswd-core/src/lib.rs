@@ -13,7 +13,7 @@ pub use storage::{Storage, copy_all};
 
 pub use data::DataReader;
 pub use header::KdfParameters;
-pub use pass_name::PassName;
+pub use pass_name::{PassName, is_under_prefix, strip_prefix_ci};
 
 use zeroize::Zeroizing;
 pub type Password = Zeroizing<String>;

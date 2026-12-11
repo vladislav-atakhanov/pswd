@@ -2,11 +2,31 @@ use std::{
     fs::{File, OpenOptions},
     io::{self},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pswd_core::{Password, Storage};
+use sha2::{Digest, Sha256};
 
 use crate::colors;
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// Time elapsed since the Unix epoch, used as the modification stamp.
+pub fn now() -> io::Result<std::time::Duration> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)
+}
 
 fn lock_storage_with(path: &StoragePath, shared: bool) -> io::Result<File> {
     // Resolve symlinks so an alias and the real vault share one lock. A path

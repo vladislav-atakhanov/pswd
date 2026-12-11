@@ -2,10 +2,9 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, BufRead, Error, ErrorKind, Read, Write},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use pswd_core::{Password, Storage};
+use pswd_core::{Password, Storage, is_under_prefix, strip_prefix_ci};
 
 use crate::{
     args::FsCommands,
@@ -117,9 +116,7 @@ fn put(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOut
     predicted.retain(|existing| existing.to_lowercase() != target);
     predicted.push(name.to_owned());
     ensure_no_file_dir_conflict(&predicted)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
+    let now = crate::utils::now()?;
     storage.insert(name, &mut content.as_slice(), now)?;
     refresh_cache(path, &mut storage);
     Ok(FsOutcome::Done)
@@ -181,8 +178,8 @@ fn mvdir(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::
     let old_norm = old.to_lowercase();
     let mut predicted = Vec::new();
     for (name, _) in inventory(&mut storage)? {
-        if is_in_prefix(&name, &old_norm) {
-            predicted.push(format!("{new}{}", suffix_after_prefix(&name, &old_norm)));
+        if is_under_prefix(&name, &old_norm) {
+            predicted.push(format!("{new}{}", strip_prefix_ci(&name, &old_norm)));
         } else {
             predicted.push(name);
         }
@@ -375,31 +372,6 @@ fn ensure_no_file_dir_conflict(names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn is_in_prefix(name: &str, prefix_norm: &str) -> bool {
-    let name = name.to_lowercase();
-    name == prefix_norm
-        || name
-            .get(prefix_norm.len()..)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Returns the original-cased part of `name` after the case-insensitive
-/// `prefix`, matching the core rename behaviour without slicing a lowercased
-/// string at a byte boundary that may not exist in the original.
-fn suffix_after_prefix(name: &str, prefix: &str) -> String {
-    let mut lowered = String::new();
-    for (index, character) in name.char_indices() {
-        lowered.extend(character.to_lowercase());
-        if lowered == prefix {
-            return name[index + character.len_utf8()..].to_owned();
-        }
-        if lowered.len() >= prefix.len() && !prefix.starts_with(&lowered) {
-            break;
-        }
-    }
-    name.to_lowercase()[prefix.len()..].to_owned()
-}
-
 /// Names-only cache of the vault inventory. The password and entry contents are
 /// never stored; the file is a disposable hint used by the VFS plugin.
 mod cache {
@@ -411,9 +383,7 @@ mod cache {
         time::UNIX_EPOCH,
     };
 
-    use sha2::{Digest, Sha256};
-
-    use crate::utils::create_private_new;
+    use crate::utils::{create_private_new, sha256_hex};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -461,13 +431,7 @@ mod cache {
 
     fn cache_path(vault: &Path, runtime_dir: &Path) -> Option<(PathBuf, PathBuf)> {
         let canonical = std::fs::canonicalize(vault).ok()?;
-        let hash = Sha256::digest(canonical.to_string_lossy().as_bytes())
-            .iter()
-            .fold(String::with_capacity(64), |mut text, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(text, "{byte:02x}");
-                text
-            });
+        let hash = sha256_hex(canonical.to_string_lossy().as_bytes());
         Some((
             runtime_dir.join("pswd-fs").join(format!("{hash}.names")),
             canonical,

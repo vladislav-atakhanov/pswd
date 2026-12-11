@@ -2,7 +2,6 @@ use std::{
     fs::File,
     io::{BufRead, Error, ErrorKind, Read, Result},
     num::NonZeroUsize,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pswd_core::{PassName, Password, Storage};
@@ -13,7 +12,7 @@ use crate::{
     generate, string_array,
     ui::{already_exists, confirm_display},
     utils::{
-        StoragePath, display_name, lock_storage, lock_storage_shared, open, open_write,
+        StoragePath, display_name, lock_storage, lock_storage_shared, now, open, open_write,
         storage_name,
     },
 };
@@ -56,9 +55,7 @@ pub(crate) fn generate_entry(
         return already_exists(display_name(name));
     }
     let password = generate::generate_password(length, true, !no_symbols)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
+    let now = now()?;
     if exists {
         storage.replace_first_line(name, &password, now)?;
     } else {
@@ -94,9 +91,7 @@ pub(crate) fn import_entries(
     force: bool,
 ) -> Result<Vec<String>> {
     let mut decoder = string_array::decode(reader);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
+    let now = now()?;
     let mut skipped = Vec::new();
     let mut name = Vec::new();
 
@@ -151,9 +146,7 @@ pub(crate) fn insert_entry(
     if !force && storage.exists(name)? {
         return already_exists(display_name(name));
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Error::other)?;
+    let now = now()?;
     storage.insert(name, &mut content.as_bytes(), now)?;
     Ok(())
 }

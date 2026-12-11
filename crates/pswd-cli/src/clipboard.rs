@@ -1,23 +1,12 @@
 use arboard::Clipboard;
 use pswd_core::Password;
-use sha2::{Digest, Sha256};
 use std::{
-    fmt::Write as FmtWrite,
     io::{self, Error, Read, Result, Write as IoWrite},
     num::NonZeroU64,
     process::{Command, Stdio},
 };
 
-use crate::colors;
-
-fn sha256(text: &str) -> String {
-    Sha256::digest(text)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{:02x}", b);
-            s
-        })
-}
+use crate::{colors, utils::sha256_hex};
 
 pub fn clear(duration: NonZeroU64) -> Result<()> {
     let mut expected = String::new();
@@ -30,7 +19,7 @@ pub fn clear(duration: NonZeroU64) -> Result<()> {
         return Ok(());
     };
     let text = Password::from(text);
-    if sha256(&text) == expected {
+    if sha256_hex(text.as_bytes()) == expected {
         clipboard.set_text("").map_err(Error::other)?;
     }
     Ok(())
@@ -38,7 +27,7 @@ pub fn clear(duration: NonZeroU64) -> Result<()> {
 
 fn clear_if_unchanged(clipboard: &mut Clipboard, expected_hash: &str) {
     if let Ok(text) = clipboard.get_text()
-        && sha256(&text) == expected_hash
+        && sha256_hex(text.as_bytes()) == expected_hash
     {
         let _ = clipboard.set_text("");
     }
@@ -60,7 +49,7 @@ pub fn copy(name: &str, text: &str, delay_secs: u64) -> Result<String> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        Some((command, sha256(text)))
+        Some((command, sha256_hex(text.as_bytes())))
     } else {
         None
     };
