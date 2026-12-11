@@ -254,7 +254,7 @@ mod tests {
         let vault = temp_path("display.pswd");
         let mut storage = make_storage(&vault, b"  original  \n");
         let message = display_entry(&mut storage, "test.txt", None, 0).unwrap();
-        assert_eq!(message, Some("original".to_owned()));
+        assert_eq!(message, Some(colors::data("original").to_string()));
         let _ = fs::remove_file(&vault);
     }
 }
