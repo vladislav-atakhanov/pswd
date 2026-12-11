@@ -69,14 +69,51 @@ fn runtime_dir() -> Option<std::path::PathBuf> {
     dirs::runtime_dir().or_else(dirs::cache_dir)
 }
 
+/// Shared prologue of the VFS commands: demand `--password-stdin` before any
+/// stdin read, then run `f` under the matching lock and storage handle.
+fn with_storage(
+    path: &StoragePath,
+    password_stdin: bool,
+    write: bool,
+    f: impl FnOnce(&mut Storage<File>) -> io::Result<()>,
+) -> io::Result<FsOutcome> {
+    if !password_stdin {
+        return Ok(FsOutcome::NeedPassword);
+    }
+    let master = read_password_stdin()?;
+    with_open_storage(path, &master, write, f)?;
+    Ok(FsOutcome::Done)
+}
+
+/// Locks and opens an already-authenticated storage. `write` selects the
+/// exclusive lock and read-write handle; the lock lives until `f` returns.
+fn with_open_storage<T>(
+    path: &StoragePath,
+    master: &Password,
+    write: bool,
+    f: impl FnOnce(&mut Storage<File>) -> io::Result<T>,
+) -> io::Result<T> {
+    let _lock = if write {
+        lock_storage(path)?
+    } else {
+        lock_storage_shared(path)?
+    };
+    let mut storage = if write {
+        open_write(path, master)?
+    } else {
+        open(path, master)?
+    };
+    f(&mut storage)
+}
+
 fn list(path: &StoragePath, prefix: &str, password_stdin: bool) -> io::Result<FsOutcome> {
     let names = if password_stdin {
         let master = read_password_stdin()?;
-        let _lock = lock_storage_shared(path)?;
-        let mut storage = open(path, &master)?;
-        let names = inventory(&mut storage)?;
-        let _ = cache::store(path.as_ref(), &names, runtime_dir().as_deref());
-        names
+        with_open_storage(path, &master, false, |storage| {
+            let names = inventory(storage)?;
+            let _ = cache::store(path.as_ref(), &names, runtime_dir().as_deref());
+            Ok(names)
+        })?
     } else {
         // The cache path opens no vault and never prompts.
         match cache::load(path.as_ref(), runtime_dir().as_deref()) {
@@ -91,16 +128,11 @@ fn list(path: &StoragePath, prefix: &str, password_stdin: bool) -> io::Result<Fs
 }
 
 fn get(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOutcome> {
-    if !password_stdin {
-        return Ok(FsOutcome::NeedPassword);
-    }
-    let master = read_password_stdin()?;
-    let _lock = lock_storage_shared(path)?;
-    let mut storage = open(path, &master)?;
-    let mut out = io::stdout().lock();
-    io::copy(&mut storage.read(name)?, &mut out)?;
-    out.flush()?;
-    Ok(FsOutcome::Done)
+    with_storage(path, password_stdin, false, |storage| {
+        let mut out = io::stdout().lock();
+        io::copy(&mut storage.read(name)?, &mut out)?;
+        out.flush()
+    })
 }
 
 fn put(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOutcome> {
@@ -109,41 +141,34 @@ fn put(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOut
     }
     validate_target(name)?;
     let (master, content) = read_password_and_content()?;
-    let _lock = lock_storage(path)?;
-    let mut storage = open_write(path, &master)?;
-    let target = name.to_lowercase();
-    let mut predicted = names_of(&inventory(&mut storage)?);
-    predicted.retain(|existing| existing.to_lowercase() != target);
-    predicted.push(name.to_owned());
-    ensure_no_file_dir_conflict(&predicted)?;
-    let now = crate::utils::now()?;
-    storage.insert(name, &mut content.as_slice(), now)?;
-    refresh_cache(path, &mut storage);
+    with_open_storage(path, &master, true, |storage| {
+        let target = name.to_lowercase();
+        let mut predicted = names_of(&inventory(storage)?);
+        predicted.retain(|existing| existing.to_lowercase() != target);
+        predicted.push(name.to_owned());
+        ensure_no_file_dir_conflict(&predicted)?;
+        let now = crate::utils::now()?;
+        storage.insert(name, &mut content.as_slice(), now)?;
+        refresh_cache(path, storage);
+        Ok(())
+    })?;
     Ok(FsOutcome::Done)
 }
 
 fn rm(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOutcome> {
-    if !password_stdin {
-        return Ok(FsOutcome::NeedPassword);
-    }
-    let master = read_password_stdin()?;
-    let _lock = lock_storage(path)?;
-    let mut storage = open_write(path, &master)?;
-    storage.remove(name)?;
-    refresh_cache(path, &mut storage);
-    Ok(FsOutcome::Done)
+    with_storage(path, password_stdin, true, |storage| {
+        storage.remove(name)?;
+        refresh_cache(path, storage);
+        Ok(())
+    })
 }
 
 fn rmdir(path: &StoragePath, prefix: &str, password_stdin: bool) -> io::Result<FsOutcome> {
-    if !password_stdin {
-        return Ok(FsOutcome::NeedPassword);
-    }
-    let master = read_password_stdin()?;
-    let _lock = lock_storage(path)?;
-    let mut storage = open_write(path, &master)?;
-    remove_dir(&mut storage, prefix)?;
-    refresh_cache(path, &mut storage);
-    Ok(FsOutcome::Done)
+    with_storage(path, password_stdin, true, |storage| {
+        remove_dir(storage, prefix)?;
+        refresh_cache(path, storage);
+        Ok(())
+    })
 }
 
 fn mv(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::Result<FsOutcome> {
@@ -152,18 +177,19 @@ fn mv(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::Res
     }
     validate_target(new)?;
     let master = read_password_stdin()?;
-    let _lock = lock_storage(path)?;
-    let mut storage = open_write(path, &master)?;
-    let old_norm = old.to_lowercase();
-    let mut predicted = names_of(&inventory(&mut storage)?);
-    for name in &mut predicted {
-        if name.to_lowercase() == old_norm {
-            *name = new.to_owned();
+    with_open_storage(path, &master, true, |storage| {
+        let old_norm = old.to_lowercase();
+        let mut predicted = names_of(&inventory(storage)?);
+        for name in &mut predicted {
+            if name.to_lowercase() == old_norm {
+                *name = new.to_owned();
+            }
         }
-    }
-    ensure_no_file_dir_conflict(&predicted)?;
-    storage.rename(old, new)?;
-    refresh_cache(path, &mut storage);
+        ensure_no_file_dir_conflict(&predicted)?;
+        storage.rename(old, new)?;
+        refresh_cache(path, storage);
+        Ok(())
+    })?;
     Ok(FsOutcome::Done)
 }
 
@@ -173,55 +199,52 @@ fn mvdir(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::
     }
     validate_target(new)?;
     let master = read_password_stdin()?;
-    let _lock = lock_storage(path)?;
-    let mut storage = open_write(path, &master)?;
-    let old_norm = old.to_lowercase();
-    let mut predicted = Vec::new();
-    for (name, _) in inventory(&mut storage)? {
-        if is_under_prefix(&name, &old_norm) {
-            predicted.push(format!("{new}{}", strip_prefix_ci(&name, &old_norm)));
-        } else {
-            predicted.push(name);
+    with_open_storage(path, &master, true, |storage| {
+        let old_norm = old.to_lowercase();
+        let mut predicted = Vec::new();
+        for (name, _) in inventory(storage)? {
+            if is_under_prefix(&name, &old_norm) {
+                predicted.push(format!("{new}{}", strip_prefix_ci(&name, &old_norm)));
+            } else {
+                predicted.push(name);
+            }
         }
-    }
-    ensure_no_file_dir_conflict(&predicted)?;
-    storage.rename_prefix(old, new)?;
-    refresh_cache(path, &mut storage);
+        ensure_no_file_dir_conflict(&predicted)?;
+        storage.rename_prefix(old, new)?;
+        refresh_cache(path, storage);
+        Ok(())
+    })?;
     Ok(FsOutcome::Done)
 }
 
 fn mkdir(path: &StoragePath, name: &str, password_stdin: bool) -> io::Result<FsOutcome> {
-    if !password_stdin {
-        return Ok(FsOutcome::NeedPassword);
-    }
-    let master = read_password_stdin()?;
-    let _lock = lock_storage_shared(path)?;
-    let mut storage = open(path, &master)?;
-    let names = inventory(&mut storage)?;
-    let target = name.to_lowercase();
-    if let Some((file, _)) = names
-        .iter()
-        .find(|(existing, _)| existing.to_lowercase() == target)
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("'{name}' is a file, not a directory (conflicts with '{file}')"),
-        ));
-    }
-    let mut rest = target.as_str();
-    while let Some(position) = rest.rfind('/') {
-        rest = &rest[..position];
+    with_storage(path, password_stdin, false, |storage| {
+        let names = inventory(storage)?;
+        let target = name.to_lowercase();
         if let Some((file, _)) = names
             .iter()
-            .find(|(existing, _)| existing.to_lowercase() == rest)
+            .find(|(existing, _)| existing.to_lowercase() == target)
         {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                format!("file '{file}' is in the way of '{name}'"),
+                format!("'{name}' is a file, not a directory (conflicts with '{file}')"),
             ));
         }
-    }
-    Ok(FsOutcome::Done)
+        let mut rest = target.as_str();
+        while let Some(position) = rest.rfind('/') {
+            rest = &rest[..position];
+            if let Some((file, _)) = names
+                .iter()
+                .find(|(existing, _)| existing.to_lowercase() == rest)
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("file '{file}' is in the way of '{name}'"),
+                ));
+            }
+        }
+        Ok(())
+    })
 }
 
 fn clip(
@@ -230,24 +253,20 @@ fn clip(
     password_stdin: bool,
     timeout: u64,
 ) -> io::Result<FsOutcome> {
-    if !password_stdin {
-        return Ok(FsOutcome::NeedPassword);
-    }
-    let master = read_password_stdin()?;
-    let _lock = lock_storage_shared(path)?;
-    let mut storage = open(path, &master)?;
-    let mut content = Vec::new();
-    storage.read(name)?.read_to_end(&mut content)?;
-    let line = content
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let line =
-        std::str::from_utf8(line).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-    let message = clipboard::copy(display_name(name), line, timeout)?;
-    eprintln!("{message}");
-    Ok(FsOutcome::Done)
+    with_storage(path, password_stdin, false, |storage| {
+        let mut content = Vec::new();
+        storage.read(name)?.read_to_end(&mut content)?;
+        let line = content
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line =
+            std::str::from_utf8(line).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+        let message = clipboard::copy(display_name(name), line, timeout)?;
+        eprintln!("{message}");
+        Ok(())
+    })
 }
 
 fn remove_dir(storage: &mut Storage<File>, prefix: &str) -> io::Result<()> {

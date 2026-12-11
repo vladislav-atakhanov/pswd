@@ -1,7 +1,6 @@
 use std::{
     fs::OpenOptions,
     io::{Error, ErrorKind, Result},
-    path::PathBuf,
 };
 
 use pswd_core::{Password, Storage, copy_all};
@@ -10,7 +9,7 @@ use crate::{
     colors,
     utils::{
         StoragePath, create_private_new, lock_storage, lock_storage_shared, prompt_password,
-        real_storage_path, sync_parent_directory,
+        real_storage_path, replace_atomically, sync_parent_directory,
     },
 };
 
@@ -53,26 +52,12 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
         let target = real_storage_path(storage_path.as_ref())?;
         let old_file = OpenOptions::new().read(true).open(&target)?;
         let mut old = Storage::open(old_file, &old_master)?;
-        let mut tmp: PathBuf = target.clone();
-        tmp.as_mut_os_string().push(".new");
-        // Never delete a pre-existing `.new`: it may be someone else's file. A stale
-        // temp from a crash must be removed by hand.
-        let new_file = create_private_new(&tmp)?;
-        let result = (|| {
+        replace_atomically(&target, |new_file| {
             let mut new = Storage::init(new_file, &new_master)?;
-            copy_all(&mut old, &mut new)
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        drop(old);
-        // shortcut: only the named hard link is replaced, upgrade if that matters
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        sync_parent_directory(&target)?;
+            copy_all(&mut old, &mut new)?;
+            drop(old); // release source handle before rename (Windows can't replace an open file)
+            Ok(())
+        })?;
         Ok(Some(format!(
             "Master password changed for {}",
             colors::path(storage_path)

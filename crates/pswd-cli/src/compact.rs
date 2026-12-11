@@ -1,17 +1,13 @@
 use std::{
     fs::{self, OpenOptions},
     io::Result,
-    path::PathBuf,
 };
 
 use pswd_core::{Password, Storage};
 
 use crate::{
     colors,
-    utils::{
-        StoragePath, create_private_new, lock_storage, prompt_password, real_storage_path,
-        sync_parent_directory,
-    },
+    utils::{StoragePath, lock_storage, prompt_password, real_storage_path, replace_atomically},
 };
 
 /// Repacks `storage_path` into a fresh container without the append-only
@@ -31,31 +27,15 @@ fn compact_with_kdf(
     let file = OpenOptions::new().read(true).open(&path)?;
     let mut old = Storage::open(file, master)?;
 
-    let mut tmp: PathBuf = path.clone();
-    tmp.as_mut_os_string().push(".new");
-    // Never delete a pre-existing `.new`: it may be someone else's file. A stale
-    // temp from a crash must be removed by hand.
-    let new_file = create_private_new(&tmp)?;
-    let result = (|| {
+    let after = replace_atomically(&path, |new_file| {
         let mut new = match kdf_parameters {
             Some(parameters) => Storage::init_with_kdf_parameters(new_file, master, parameters)?,
             None => Storage::init(new_file, master)?,
         };
-        pswd_core::copy_all(&mut old, &mut new)
-    })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    drop(old); // release source handle before rename (Windows can't replace an open file)
-    let after = fs::metadata(&tmp)?.len();
-    // shortcut: only the named hard link is replaced, upgrade if that matters
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    // Make the rename itself durable, not just the file contents.
-    sync_parent_directory(&path)?;
+        pswd_core::copy_all(&mut old, &mut new)?;
+        drop(old); // release source handle before rename (Windows can't replace an open file)
+        Ok(())
+    })?;
 
     Ok(format!(
         "Compacted {} ({} -> {} bytes)",
@@ -106,7 +86,7 @@ mod tests {
     use std::{
         fs::File,
         io::{ErrorKind, Read},
-        path::Path,
+        path::{Path, PathBuf},
     };
 
     const MASTER: &str = "master";

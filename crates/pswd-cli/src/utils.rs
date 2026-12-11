@@ -140,6 +140,33 @@ pub fn real_storage_path(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path)
 }
 
+/// Writes a replacement for `path` into a `.new` sibling and renames it over the
+/// original once `write` succeeds. Returns the size of the replacement.
+///
+/// A pre-existing `.new` is never deleted: it may be someone else's file, and a
+/// stale temp from a crash must be removed by hand.
+pub fn replace_atomically(
+    path: &Path,
+    write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut tmp: PathBuf = path.to_owned();
+    tmp.as_mut_os_string().push(".new");
+    let new_file = create_private_new(&tmp)?;
+    if let Err(e) = write(new_file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let after = std::fs::metadata(&tmp)?.len();
+    // shortcut: only the named hard link is replaced, upgrade if that matters
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Make the rename itself durable, not just the file contents.
+    sync_parent_directory(path)?;
+    Ok(after)
+}
+
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
