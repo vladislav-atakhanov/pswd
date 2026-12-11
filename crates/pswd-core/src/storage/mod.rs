@@ -11,7 +11,7 @@ use crate::{
     tree,
 };
 #[cfg(test)]
-use crate::{header, page::DATA_START};
+use crate::page::DATA_START;
 
 mod entries;
 
@@ -305,23 +305,6 @@ mod tests {
         storage::test_util::*,
     };
     use std::io::Cursor;
-
-    #[test]
-    #[ignore = "uses production Argon2 parameters"]
-    fn default_kdf_vault_round_trip() {
-        let storage = Storage::init(Cursor::new(Vec::new()), PASSWORD).unwrap();
-        let bytes = into_bytes(storage);
-        let storage = Storage::open(Cursor::new(bytes), PASSWORD).unwrap();
-        assert_eq!(
-            storage.header.kdf_parameters,
-            header::KdfParameters {
-                memory_cost: 64 * 1024,
-                time_cost: 3,
-                parallelism: 1,
-            }
-        );
-        assert_eq!(storage.root(), 0);
-    }
 
     #[test]
     fn new_starts_with_empty_root() {

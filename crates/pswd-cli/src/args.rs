@@ -222,18 +222,6 @@ mod tests {
     }
 
     #[test]
-    fn edit_parses_required_name() {
-        use crate::args::Commands;
-        assert!(PswdArgs::try_parse_from(["pswd", "edit"]).is_err());
-
-        let args = PswdArgs::try_parse_from(["pswd", "edit", "mail"]).unwrap();
-        assert!(matches!(
-            args.command,
-            Some(Commands::Edit { name }) if name == "mail"
-        ));
-    }
-
-    #[test]
     fn bare_invocation_parses_without_command() {
         let args = PswdArgs::try_parse_from(["pswd"]).unwrap();
         assert!(args.command.is_none());

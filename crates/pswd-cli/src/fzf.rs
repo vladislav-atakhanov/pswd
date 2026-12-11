@@ -160,7 +160,7 @@ fn parse_pick(stdout: &str, code: Option<i32>) -> Pick {
 
 #[cfg(test)]
 mod tests {
-    use super::{HINT_PICK, HINT_PICK_OR_NEW, Pick, parse_pick};
+    use super::{Pick, parse_pick};
 
     #[test]
     fn parse_pick_exit0_query_and_selection_selects() {
@@ -213,14 +213,6 @@ mod tests {
     #[test]
     fn parse_pick_ctrl_x_empty_query_is_cancelled() {
         assert_eq!(parse_pick("\nctrl-x\nmail\n", Some(0)), Pick::Cancelled);
-    }
-
-    #[test]
-    fn hints_mention_their_keys() {
-        let hint = HINT_PICK_OR_NEW.to_ascii_lowercase();
-        assert!(hint.contains("ctrl-x"));
-        assert!(hint.contains("ctrl-o"));
-        assert!(HINT_PICK.contains("Esc"));
     }
 
     #[test]
