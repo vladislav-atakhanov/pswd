@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufRead, Error, ErrorKind, Read, Write},
+    io::{self, Error, ErrorKind, Read, Write},
 };
 
 use pswd_core::{Password, Storage, is_under_prefix, strip_prefix_ci};
@@ -9,7 +9,10 @@ use pswd_core::{Password, Storage, is_under_prefix, strip_prefix_ci};
 use crate::{
     args::FsCommands,
     clipboard,
-    utils::{StoragePath, display_name, lock_storage, lock_storage_shared, open, open_write},
+    utils::{
+        StoragePath, display_name, lock_storage, lock_storage_shared, open, open_write,
+        read_password_line,
+    },
 };
 
 /// Outcome of a VFS command. `NeedPassword` means the caller must retry with
@@ -20,46 +23,22 @@ pub(crate) enum FsOutcome {
     NeedPassword,
 }
 
-pub(crate) fn run(command: FsCommands, path: &StoragePath, timeout: u64) -> io::Result<FsOutcome> {
+pub(crate) fn run(
+    command: FsCommands,
+    path: &StoragePath,
+    timeout: u64,
+    password_stdin: bool,
+) -> io::Result<FsOutcome> {
     match command {
-        FsCommands::List {
-            prefix,
-            password_stdin,
-        } => list(path, prefix.as_deref().unwrap_or(""), password_stdin),
-        FsCommands::Get {
-            name,
-            password_stdin,
-        } => get(path, &name, password_stdin),
-        FsCommands::Put {
-            name,
-            password_stdin,
-        } => put(path, &name, password_stdin),
-        FsCommands::Rm {
-            name,
-            password_stdin,
-        } => rm(path, &name, password_stdin),
-        FsCommands::Rmdir {
-            prefix,
-            password_stdin,
-        } => rmdir(path, &prefix, password_stdin),
-        FsCommands::Mv {
-            old,
-            new,
-            password_stdin,
-        } => mv(path, &old, &new, password_stdin),
-        FsCommands::Mvdir {
-            old,
-            new,
-            password_stdin,
-        } => mvdir(path, &old, &new, password_stdin),
-        FsCommands::Mkdir {
-            name,
-            password_stdin,
-        } => mkdir(path, &name, password_stdin),
-        FsCommands::Clip {
-            name,
-            password_stdin,
-        } => clip(path, &name, password_stdin, timeout),
+        FsCommands::List { prefix } => list(path, prefix.as_deref().unwrap_or(""), password_stdin),
+        FsCommands::Get { name } => get(path, &name, password_stdin),
+        FsCommands::Put { name } => put(path, &name, password_stdin),
+        FsCommands::Rm { name } => rm(path, &name, password_stdin),
+        FsCommands::Rmdir { prefix } => rmdir(path, &prefix, password_stdin),
+        FsCommands::Mv { old, new } => mv(path, &old, &new, password_stdin),
+        FsCommands::Mvdir { old, new } => mvdir(path, &old, &new, password_stdin),
+        FsCommands::Mkdir { name } => mkdir(path, &name, password_stdin),
+        FsCommands::Clip { name } => clip(path, &name, password_stdin, timeout),
     }
 }
 
@@ -80,7 +59,7 @@ fn with_storage(
     if !password_stdin {
         return Ok(FsOutcome::NeedPassword);
     }
-    let master = read_password_stdin()?;
+    let master = read_password_line(&mut io::stdin().lock())?;
     with_open_storage(path, &master, write, f)?;
     Ok(FsOutcome::Done)
 }
@@ -108,7 +87,7 @@ fn with_open_storage<T>(
 
 fn list(path: &StoragePath, prefix: &str, password_stdin: bool) -> io::Result<FsOutcome> {
     let names = if password_stdin {
-        let master = read_password_stdin()?;
+        let master = read_password_line(&mut io::stdin().lock())?;
         with_open_storage(path, &master, false, |storage| {
             let names = inventory(storage)?;
             let _ = cache::store(path.as_ref(), &names, runtime_dir().as_deref());
@@ -176,7 +155,7 @@ fn mv(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::Res
         return Ok(FsOutcome::NeedPassword);
     }
     validate_target(new)?;
-    let master = read_password_stdin()?;
+    let master = read_password_line(&mut io::stdin().lock())?;
     with_open_storage(path, &master, true, |storage| {
         let old_norm = old.to_lowercase();
         let mut predicted = names_of(&inventory(storage)?);
@@ -198,7 +177,7 @@ fn mvdir(path: &StoragePath, old: &str, new: &str, password_stdin: bool) -> io::
         return Ok(FsOutcome::NeedPassword);
     }
     validate_target(new)?;
-    let master = read_password_stdin()?;
+    let master = read_password_line(&mut io::stdin().lock())?;
     with_open_storage(path, &master, true, |storage| {
         let old_norm = old.to_lowercase();
         let mut predicted = Vec::new();
@@ -323,12 +302,6 @@ fn write_frames(out: &mut impl Write, names: &[(String, u64)]) -> io::Result<()>
     Ok(())
 }
 
-fn read_password_stdin() -> io::Result<Password> {
-    let stdin = io::stdin();
-    let mut lock = stdin.lock();
-    read_password_line(&mut lock)
-}
-
 fn read_password_and_content() -> io::Result<(Password, Vec<u8>)> {
     let stdin = io::stdin();
     let mut lock = stdin.lock();
@@ -336,18 +309,6 @@ fn read_password_and_content() -> io::Result<(Password, Vec<u8>)> {
     let mut content = Vec::new();
     lock.read_to_end(&mut content)?;
     Ok((password, content))
-}
-
-fn read_password_line(reader: &mut impl BufRead) -> io::Result<Password> {
-    let mut password = Password::default();
-    reader.read_line(&mut password)?;
-    while password.ends_with('\n') || password.ends_with('\r') {
-        password.pop();
-    }
-    if password.is_empty() {
-        return Err(Error::new(ErrorKind::InvalidInput, "empty password"));
-    }
-    Ok(password)
 }
 
 fn validate_target(name: &str) -> io::Result<()> {

@@ -14,6 +14,10 @@ pub(crate) struct PswdArgs {
 
     #[arg(long, env = "PSWD_CLIP_TIME", global = true, default_value_t = 45)]
     pub(crate) timeout: u64,
+
+    /// Read the master password from the first line of stdin instead of prompting.
+    #[arg(long, global = true)]
+    pub(crate) password_stdin: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -140,53 +144,15 @@ pub(crate) enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum FsCommands {
-    List {
-        prefix: Option<String>,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Get {
-        name: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Put {
-        name: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Rm {
-        name: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Rmdir {
-        prefix: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Mv {
-        old: String,
-        new: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Mvdir {
-        old: String,
-        new: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Mkdir {
-        name: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    Clip {
-        name: String,
-        #[arg(long)]
-        password_stdin: bool,
-    },
+    List { prefix: Option<String> },
+    Get { name: String },
+    Put { name: String },
+    Rm { name: String },
+    Rmdir { prefix: String },
+    Mv { old: String, new: String },
+    Mvdir { old: String, new: String },
+    Mkdir { name: String },
+    Clip { name: String },
 }
 
 #[cfg(test)]
@@ -225,5 +191,20 @@ mod tests {
     fn bare_invocation_parses_without_command() {
         let args = PswdArgs::try_parse_from(["pswd"]).unwrap();
         assert!(args.command.is_none());
+        assert!(!args.password_stdin);
+    }
+
+    #[test]
+    fn password_stdin_is_a_global_flag() {
+        let cases: &[&[&str]] = &[
+            &["pswd", "--password-stdin", "show", "mail", "--yes"],
+            &["pswd", "show", "mail", "--yes", "--password-stdin"],
+            &["pswd", "--password-stdin", "fs", "get", "mail"],
+            &["pswd", "fs", "get", "mail", "--password-stdin"],
+        ];
+        for argv in cases {
+            let args = PswdArgs::try_parse_from(*argv).unwrap();
+            assert!(args.password_stdin, "failed to parse {argv:?}");
+        }
     }
 }

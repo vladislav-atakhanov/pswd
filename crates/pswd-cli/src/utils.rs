@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    io::{self},
+    io::{self, BufRead, Error, ErrorKind},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -100,8 +100,11 @@ pub fn is_storage_name(name: &str) -> bool {
     without_entry_suffix(name).len() != name.len()
 }
 
-pub fn storage_password(path: &StoragePath) -> io::Result<Password> {
-    prompt_password(format!("Password for {}: ", colors::path(path)))
+pub fn storage_password(path: &StoragePath, password_stdin: bool) -> io::Result<Password> {
+    prompt_password(
+        format!("Password for {}: ", colors::path(path)),
+        password_stdin,
+    )
 }
 
 pub fn open(path: &StoragePath, master: &Password) -> io::Result<Storage<File>> {
@@ -185,9 +188,25 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn prompt_password(message: impl ToString) -> io::Result<Password> {
+pub fn prompt_password(message: impl ToString, password_stdin: bool) -> io::Result<Password> {
+    if password_stdin {
+        return read_password_line(&mut io::stdin().lock());
+    }
     let master = rpassword::prompt_password(message)?;
     Ok(Password::from(master))
+}
+
+/// Reads one line from `reader`, stripping a trailing `\n` or `\r\n`.
+pub(crate) fn read_password_line(reader: &mut impl BufRead) -> io::Result<Password> {
+    let mut password = Password::default();
+    reader.read_line(&mut password)?;
+    while password.ends_with('\n') || password.ends_with('\r') {
+        password.pop();
+    }
+    if password.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "empty password"));
+    }
+    Ok(password)
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +255,21 @@ impl std::str::FromStr for StoragePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_password_line_strips_endings_and_rejects_empty() {
+        let read = |input: &str| read_password_line(&mut io::Cursor::new(input.as_bytes()));
+
+        assert_eq!(read("secret\n").unwrap().as_str(), "secret");
+        assert_eq!(read("secret\r\n").unwrap().as_str(), "secret");
+        assert_eq!(read("secret").unwrap().as_str(), "secret");
+
+        for empty in ["\n", "\r\n", ""] {
+            let error = read(empty).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "input {empty:?}");
+            assert_eq!(error.to_string(), "empty password", "input {empty:?}");
+        }
+    }
 
     #[test]
     fn lock_file_serializes_access_and_is_private() {

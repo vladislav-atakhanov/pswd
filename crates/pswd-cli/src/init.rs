@@ -13,8 +13,8 @@ use crate::{
     },
 };
 
-fn get_master_password(r: &str, p: &str) -> Result<Password> {
-    let password = prompt_password(r)?;
+fn get_master_password(r: &str, p: &str, password_stdin: bool) -> Result<Password> {
+    let password = prompt_password(r, password_stdin)?;
 
     if password.is_empty() {
         return Err(Error::new(
@@ -23,7 +23,12 @@ fn get_master_password(r: &str, p: &str) -> Result<Password> {
         ));
     }
 
-    let repeat = prompt_password(p)?;
+    // Stdin supplies the password once; there is no second line to compare.
+    let repeat = if password_stdin {
+        password.clone()
+    } else {
+        prompt_password(p, false)?
+    };
 
     if password != repeat {
         return Err(Error::new(ErrorKind::InvalidInput, "Passwords don't match"));
@@ -32,10 +37,10 @@ fn get_master_password(r: &str, p: &str) -> Result<Password> {
     Ok(password)
 }
 
-pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
+pub fn init(storage_path: &StoragePath, password_stdin: bool) -> Result<Option<String>> {
     if std::fs::exists(storage_path)? {
         let msg = format!("Current password for {}: ", colors::path(storage_path));
-        let old_master = prompt_password(msg)?;
+        let old_master = prompt_password(msg, password_stdin)?;
         // Validate the old password before asking for the new one twice, so a wrong
         // password doesn't make the user retype the new password for nothing.
         {
@@ -46,7 +51,7 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
             )?;
         }
         let msg = format!("New password for {}: ", colors::path(storage_path));
-        let new_master = get_master_password(&msg, "Repeat new password: ")?;
+        let new_master = get_master_password(&msg, "Repeat new password: ", password_stdin)?;
         let _lock = lock_storage(storage_path)?;
 
         let target = real_storage_path(storage_path.as_ref())?;
@@ -63,19 +68,22 @@ pub fn init(storage_path: &StoragePath) -> Result<Option<String>> {
             colors::path(storage_path)
         )))
     } else {
-        let (_, message) = create_new(storage_path)?;
+        let (_, message) = create_new(storage_path, password_stdin)?;
         Ok(message)
     }
 }
 
 /// Prompts for a master password and creates a new storage, returning the
 /// password so an interactive session can continue without asking again.
-pub fn create_new(storage_path: &StoragePath) -> Result<(Password, Option<String>)> {
+pub fn create_new(
+    storage_path: &StoragePath,
+    password_stdin: bool,
+) -> Result<(Password, Option<String>)> {
     let msg = format!(
         "Password for new storage at {}: ",
         colors::path(storage_path)
     );
-    let master = get_master_password(&msg, "Repeat password: ")?;
+    let master = get_master_password(&msg, "Repeat password: ", password_stdin)?;
     let _lock = lock_storage(storage_path)?;
     // Another process may have created the storage while we prompted.
     if std::fs::exists(storage_path.as_ref())? {

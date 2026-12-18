@@ -94,7 +94,7 @@ fn storage_actions(path: &StoragePath, master: &Password) -> Result<StorageOutco
             Ok(StorageOutcome::Continue(Some(message)))
         }
         STORAGE_CHANGE_MASTER => loop {
-            match init::init(path) {
+            match init::init(path, false) {
                 Ok(Some(message)) => break Ok(StorageOutcome::Lock(Some(message))),
                 Ok(None) => break Ok(StorageOutcome::Lock(None)),
                 Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) => {
@@ -134,7 +134,7 @@ pub(crate) fn unlock_with(
 }
 
 fn unlock(path: &StoragePath) -> Result<Password> {
-    unlock_with(path, || storage_password(path))
+    unlock_with(path, || storage_password(path, false))
 }
 
 pub(crate) fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
@@ -165,7 +165,7 @@ pub(crate) fn interactive(path: &StoragePath, timeout: u64) -> Result<()> {
         (unlock(&path)?, None)
     } else {
         loop {
-            match init::create_new(&path) {
+            match init::create_new(&path, false) {
                 Ok(created) => break created,
                 Err(e) if e.kind() == ErrorKind::InvalidInput => {
                     eprintln!("{e}. Try again.");

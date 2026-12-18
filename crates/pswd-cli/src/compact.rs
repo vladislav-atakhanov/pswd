@@ -45,8 +45,11 @@ fn compact_with_kdf(
     ))
 }
 
-pub fn compact(storage_path: &StoragePath) -> Result<()> {
-    let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
+pub fn compact(storage_path: &StoragePath, password_stdin: bool) -> Result<()> {
+    let master = prompt_password(
+        format!("Password for {}: ", colors::path(storage_path)),
+        password_stdin,
+    )?;
     let _lock = lock_storage(storage_path)?;
     println!("{}", compact_with(storage_path, &master)?);
     Ok(())
@@ -73,8 +76,11 @@ pub fn recover_with(storage_path: &StoragePath, master: &Password) -> Result<Str
     }
 }
 
-pub fn recover(storage_path: &StoragePath) -> Result<String> {
-    let master = prompt_password(format!("Password for {}: ", colors::path(storage_path)))?;
+pub fn recover(storage_path: &StoragePath, password_stdin: bool) -> Result<String> {
+    let master = prompt_password(
+        format!("Password for {}: ", colors::path(storage_path)),
+        password_stdin,
+    )?;
     let _lock = lock_storage(storage_path)?;
     recover_with(storage_path, &master)
 }
